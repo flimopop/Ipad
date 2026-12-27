@@ -7,10 +7,15 @@
 #import <dlfcn.h>
 #import <errno.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 #import <string.h>
 #import <sys/mman.h>
 #import <unistd.h>
+
+/* mach_vm_protect is a Mach trap stub exported by libsystem_kernel; the
+ * SDK's mach/mach_vm.h is marked unsupported on iOS, so declare the ABI. */
+extern int mach_vm_protect(uint32_t target_task, uint64_t address,
+                           uint64_t size, int set_maximum,
+                           int new_protection);
 
 /*
  * xnu-13432 / 24A446 vm_map_entry layout (from the kernel type encodings and
