@@ -84,15 +84,6 @@ static void TCSLog(NSString *format, ...) {
     TCTweakCoreWatcherLog(line);
 }
 
-/* Same kernel-pointer predicate the Duo executor uses (42-bit VA layout,
- * tolerates a top-byte tag in bits 56..59). */
-static BOOL TCSKernelPointer(uint64_t value) {
-    uint64_t normalized = value | 0x0f00000000000000ULL;
-    return value != 0 &&
-        (normalized & 0xfffffc0000000000ULL) == 0xfffffc0000000000ULL &&
-        (value & 0x20000000000ULL) != 0;
-}
-
 /* Signed kernel pointers carry their PAC in bits 48..63 and any tag in
  * bits 42..47. Mask to the 42-bit VA and sign-extend from bit 41. */
 static uint64_t TCSCanonicalize(uint64_t value) {
@@ -101,19 +92,33 @@ static uint64_t TCSCanonicalize(uint64_t value) {
     return x;
 }
 
+/* Kernel data pointers come in two forms on this build:
+ *   - 0xfffffe... 42-bit sign-extended kernel VAs (possibly PAC-signed)
+ *   - 0xfffffdf0... 56-bit physmap/aperture VAs (top byte 0xff, bit 47 sign)
+ * Normalize either form; PAC-signed 42-bit pointers lose their signature. */
+static uint64_t TCSNormalizePointer(uint64_t raw) {
+    if (!raw) return 0;
+    uint64_t c42 = TCSCanonicalize(raw);
+    if (c42 >= 0xfffffe0000000000ULL && c42 != ~0ULL) return c42;
+    uint64_t v = raw & 0x00ffffffffffffffULL;
+    if (v & 0x0000800000000000ULL) v |= 0xff00000000000000ULL;
+    if (v >= 0xfffff00000000000ULL && v != ~0ULL) return v;
+    return c42;
+}
+
+static BOOL TCSKernelPointer(uint64_t value) {
+    return value >= 0xfffff00000000000ULL && value != ~0ULL;
+}
+
+/* Address is used verbatim: callers pass already-normalized pointers or
+ * physmap aperture VAs returned by TCSPtovLookup(). */
 static BOOL TCSRead(TCKernel *kernel, uint64_t address, void *buffer,
                     size_t size, NSString *label) {
-    uint64_t krwAddress = TCSCanonicalize(address);
-    if (krwAddress < 0xfffffe0000000000ULL) {
-        TCSLog(@"CSBLOB read rejected %@ non-kernel addr=0x%llx",
-               label, (unsigned long long)address);
-        return NO;
-    }
-    if ([kernel readAddress:krwAddress buffer:buffer size:size]) return YES;
+    if ([kernel readAddress:address buffer:buffer size:size]) return YES;
     usleep(5000);
-    if ([kernel readAddress:krwAddress buffer:buffer size:size]) return YES;
+    if ([kernel readAddress:address buffer:buffer size:size]) return YES;
     TCSLog(@"CSBLOB read failed %@ addr=0x%llx size=%zu err=%@",
-           label, (unsigned long long)krwAddress, size,
+           label, (unsigned long long)address, size,
            krw_last_error() ?: @"unknown");
     return NO;
 }
@@ -127,13 +132,13 @@ static BOOL TCSReadPtr(TCKernel *kernel, uint64_t address, uint64_t *value,
                        NSString *label) {
     uint64_t raw = 0;
     if (!TCSRead64(kernel, address, &raw, label)) return NO;
-    uint64_t canonical = TCSCanonicalize(raw);
-    if (!TCSKernelPointer(canonical)) {
-        TCSLog(@"CSBLOB %@ bad pointer raw=0x%llx canon=0x%llx",
-               label, (unsigned long long)raw, (unsigned long long)canonical);
+    uint64_t normalized = TCSNormalizePointer(raw);
+    if (!TCSKernelPointer(normalized)) {
+        TCSLog(@"CSBLOB %@ bad pointer raw=0x%llx norm=0x%llx",
+               label, (unsigned long long)raw, (unsigned long long)normalized);
         return NO;
     }
-    *value = canonical;
+    *value = normalized;
     return YES;
 }
 
@@ -235,7 +240,7 @@ static BOOL TCSReadFdChain(TCKernel *kernel, uint64_t proc, int fd,
                            TCFdChain *out, NSString *tag) {
     memset(out, 0, sizeof(*out));
     uint64_t ofiles = 0;
-    if (!TCSReadPtr(kernel, TCSCanonicalize(proc) + TCSProcPfdOfilesOffset,
+    if (!TCSReadPtr(kernel, proc + TCSProcPfdOfilesOffset,
                     &ofiles, [tag stringByAppendingString:@" fd_ofiles"]))
         return NO;
     out->ofiles = ofiles;
@@ -285,8 +290,8 @@ static BOOL TCSPtovLoad(TCKernel *kernel, uint64_t slide, NSString **detail) {
         if (detail) *detail = @"ptov globals unreadable";
         return NO;
     }
-    uint64_t countPtr = TCSCanonicalize(countPtrRaw);
-    uint64_t tablePtr = TCSCanonicalize(tablePtrRaw);
+    uint64_t countPtr = TCSNormalizePointer(countPtrRaw);
+    uint64_t tablePtr = TCSNormalizePointer(tablePtrRaw);
     if (!enabled || !TCSKernelPointer(countPtr) || !TCSKernelPointer(tablePtr)) {
         if (detail) *detail = [NSString stringWithFormat:
             @"ptov header invalid enabled=%u countPtr=0x%llx tablePtr=0x%llx",
@@ -346,7 +351,7 @@ static uint64_t TCSKernelPmap(TCKernel *kernel, NSString **detail) {
         if (detail) *detail = @"own proc unavailable";
         return 0;
     }
-    uint64_t proc = TCSCanonicalize(selfInfo.procAddress);
+    uint64_t proc = TCSNormalizePointer(selfInfo.procAddress);
     uint64_t procRo = 0, task = 0, map = 0, pmap = 0;
     if (!TCSReadPtr(kernel, proc + TCSProcRoOffset, &procRo, @"proc.p_proc_ro")) {
         if (detail) *detail = @"proc_ro unavailable";
@@ -376,7 +381,7 @@ static BOOL TCSVAToPA(TCKernel *kernel, uint64_t pmap, uint64_t va,
         if (detail) *detail = @"pmap root fields unreadable";
         return NO;
     }
-    rootVA = TCSCanonicalize(rootRaw);
+    rootVA = TCSNormalizePointer(rootRaw);
     if (!TCSKernelPointer(rootVA)) {
         rootVA = TCSPtovLookup(rootPA & 0x0000fffffffff000ULL);
         if (!rootVA) {
@@ -593,7 +598,7 @@ BOOL TCCSBlobPrepareFakePlatformForDylib(NSString *path,
     if (!selfInfo || !selfInfo.procAddress) {
         return TCSFail(error, 7, @"could not resolve own proc");
     }
-    uint64_t proc = TCSCanonicalize(selfInfo.procAddress);
+    uint64_t proc = TCSNormalizePointer(selfInfo.procAddress);
     if (!TCSKernelPointer(proc)) {
         return TCSFail(error, 8, [NSString stringWithFormat:
             @"own proc address invalid 0x%llx", (unsigned long long)proc]);
