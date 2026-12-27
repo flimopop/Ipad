@@ -1,0 +1,60 @@
+name: Build Hvrizxn
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    # Xcode 27 + iOS 27 SDK: Terminus needs the 27.x vm_statistics64 layout
+    # (0x1a0 bytes); the default macos-latest Xcode 26 SDK has the old one.
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain probe
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            if command -v brew >/dev/null 2>&1; then
+              brew install xcodegen
+            else
+              echo "xcodegen missing and brew unavailable" >&2
+              exit 1
+            fi
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned arm64e IPA
+        run: |
+          set -euo pipefail
+          xcodebuild -project Hvrizxn.xcodeproj -scheme Hvrizxn \
+            -configuration Release -sdk iphoneos -arch arm64e \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          APP="build/DerivedData/Build/Products/Release-iphoneos/Hvrizxn.app"
+          test -d "$APP"
+          test -f "$APP/TweakCoreShims/TweakCorePathShim.dylib"
+          test -f "$APP/TweakCoreShims/TweakCoreCompat.dylib"
+          test -f "$APP/TweakCoreShims/TweakCoreHook.dylib"
+          test -f "$APP/read_template.hwx"
+          test -f "$APP/zero_h18_template.hwx"
+          rm -rf build/Payload && mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          (cd build && rm -f Hvrizxn.ipa hvrizxn-version-1.ipa && \
+            zip -qry hvrizxn-version-1.ipa Payload && \
+            ln -s hvrizxn-version-1.ipa Hvrizxn.ipa)
+          sha256sum build/hvrizxn-version-1.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hvrizxn-unsigned
+          path: build/hvrizxn-version-1.ipa
+          if-no-files-found: error
+          retention-days: 7

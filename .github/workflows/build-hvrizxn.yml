@@ -1,0 +1,74 @@
+name: build-hvrizxn-ipad146
+
+on:
+  push:
+    paths:
+      - 'hvrizxn/**'
+      - '.github/workflows/build-hvrizxn.yml'
+  workflow_dispatch:
+
+jobs:
+  ipa:
+    # Xcode 27 + iOS 27 SDK (the 27.x vm_statistics64 is 0x1a0 bytes).
+    runs-on: xcode-27
+    defaults:
+      run:
+        working-directory: hvrizxn
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain probe
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            if command -v brew >/dev/null 2>&1; then
+              brew install xcodegen
+            else
+              echo "xcodegen missing and brew unavailable" >&2
+              exit 1
+            fi
+          fi
+          xcodegen --version
+
+      - name: Static sanity checks (iPad14,6 profile + offsets)
+        run: |
+          set -euo pipefail
+          grep -q 'ipad14,6-24A446' Hvrizxn/Terminus/krw/target_profile.m
+          grep -q 'KRWDuoRemoteCallTarget24A446IPad146' Hvrizxn/TweakCore/offsets_24a94425.h
+          grep -q 'KRWDuoRemoteCallTarget24A446IPad146' Hvrizxn/TweakCore/duo_milestone.m
+          grep -q '0xfffffe000b6bc540' Hvrizxn/TweakCore/offsets_24a94425.h
+          grep -q '0xfffffe000b6fb1f8' Hvrizxn/TweakCore/offsets_24a94425.h
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned arm64e IPA
+        run: |
+          set -euo pipefail
+          xcodebuild -project Hvrizxn.xcodeproj -scheme Hvrizxn \
+            -configuration Release -sdk iphoneos -arch arm64e \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          APP="build/DerivedData/Build/Products/Release-iphoneos/Hvrizxn.app"
+          test -d "$APP"
+          test -f "$APP/TweakCoreShims/TweakCorePathShim.dylib"
+          test -f "$APP/TweakCoreShims/TweakCoreCompat.dylib"
+          test -f "$APP/TweakCoreShims/TweakCoreHook.dylib"
+          test -f "$APP/read_template.hwx"
+          test -f "$APP/zero_h18_template.hwx"
+          rm -rf build/Payload && mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          (cd build && rm -f Hvrizxn.ipa hvrizxn-version-1.ipa && \
+            zip -qry hvrizxn-version-1.ipa Payload && \
+            ln -s hvrizxn-version-1.ipa Hvrizxn.ipa)
+          sha256sum build/hvrizxn-version-1.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hvrizxn-unsigned-ipad146
+          path: hvrizxn/build/hvrizxn-version-1.ipa
+          if-no-files-found: error
+          retention-days: 7
