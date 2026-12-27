@@ -6,9 +6,9 @@
 #
 # Optional environment:
 #   KERNELCACHE_IM4P=/path/to/kernelcache.im4p  bundle an exact-build kernelcache
-#                                               into the app as
-#                                               kernelcache.ipad14,5-24A446 so the
-#                                               resolver works without network.
+#                                               into the app for both iPad14,5
+#                                               and iPad14,6 (shared image) so
+#                                               the resolver works without network.
 #   BUNDLE_KERNELCACHE=0                        never bundle, even if a file is
 #                                               present under kernelcache/.
 #
@@ -19,7 +19,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 OUT="$BUILD/out"
 PROFILE_ID="ipad14,5-24A446"
-BUNDLED_NAME="kernelcache.$PROFILE_ID"
+PROFILE_IDS=("ipad14,5-24A446" "ipad14,6-24A446")
 
 rm -rf "$OUT" "$BUILD/ipa" "$BUILD/Terminus-unsigned.ipa"
 mkdir -p "$OUT" "$BUILD/ipa"
@@ -60,8 +60,10 @@ if [ -z "$KC" ] && [ -f "$ROOT/kernelcache/$PROFILE_ID.im4p" ] && [ "${BUNDLE_KE
 fi
 if [ -n "$KC" ]; then
     test -f "$KC" || { echo "KERNELCACHE_IM4P not found: $KC" >&2; exit 1; }
-    cp "$KC" "$APP/$BUNDLED_NAME"
-    echo "bundled kernelcache: $BUNDLED_NAME ($(wc -c < "$KC" | tr -d ' ') bytes)"
+    for id in "${PROFILE_IDS[@]}"; do
+        cp "$KC" "$APP/kernelcache.$id"
+        echo "bundled kernelcache: kernelcache.$id ($(wc -c < "$KC" | tr -d ' ') bytes)"
+    done
 else
     echo "note: kernelcache not bundled; first run needs network access"
 fi

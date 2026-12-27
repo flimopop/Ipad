@@ -3,10 +3,10 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Static offsets for iPad14,5 / iPadOS 27.0.1 (24A446), derived from the exact
-/// kernelcache. Every offset below is validated against live memory before a
-/// write is issued; a mismatch leaves kernel state untouched.
-FOUNDATION_EXPORT BOOL KRWIPad145ProfileMatches(void);
+/// Static offsets for iPad14,5 / iPad14,6 on iPadOS 27.0.1 (24A446), derived
+/// from the exact shared kernelcache. Every offset below is validated against
+/// live memory before a write is issued; a mismatch leaves kernel state untouched.
+FOUNDATION_EXPORT BOOL KRWIPad14RootProfileMatches(void);
 
 /// Raises the current process to root (uid/euid/gid 0) by editing its own
 /// credential through the open KRW session. Per-boot only; no persistence.

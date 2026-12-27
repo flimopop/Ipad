@@ -73,11 +73,11 @@ static NSString *SystemValue(const char *name)
     self.rootButton.tintColor = UIColor.blackColor;
     self.rootButton.titleLabel.font = [UIFont monospacedSystemFontOfSize:14
                                                                 weight:UIFontWeightSemibold];
-    NSString *rootTitle = KRWIPad145ProfileMatches() ? @"ROOT (iPad14,5)" : @"ROOT (unsupported build)";
+    NSString *rootTitle = KRWIPad14RootProfileMatches() ? @"ROOT (iPad14,5/6)" : @"ROOT (unsupported build)";
     [self.rootButton setTitle:rootTitle forState:UIControlStateNormal];
     [self.rootButton addTarget:self action:@selector(runRoot)
               forControlEvents:UIControlEventTouchUpInside];
-    if (!KRWIPad145ProfileMatches()) {
+    if (!KRWIPad14RootProfileMatches()) {
         self.rootButton.enabled = NO;
     }
 
@@ -179,7 +179,7 @@ static NSString *SystemValue(const char *name)
         self.runButton.enabled = status != KRWStatusOK;
         [self.runButton setTitle:status == KRWStatusOK ? @"PASS" : @"TRY AGAIN"
                          forState:UIControlStateNormal];
-        self.rootButton.enabled = status == KRWStatusOK && KRWIPad145ProfileMatches();
+        self.rootButton.enabled = status == KRWStatusOK && KRWIPad14RootProfileMatches();
     });
 }
 
@@ -190,7 +190,7 @@ static NSString *SystemValue(const char *name)
     self.rootButton.enabled = NO;
     self.runButton.enabled = NO;
     self.output.text = self.headerText;
-    [self appendStage:@"ROOT (iPad14,5)"];
+    [self appendStage:@"ROOT (iPad14,5/6)"];
     [self append:@"Editing this process's credential through the live KRW session."];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         krw_log_block_t logger = ^(NSString *line) {
@@ -319,7 +319,7 @@ static NSString *SystemValue(const char *name)
             }
         }
         if (rootRequested) {
-            [self appendStage:@"3/3  ROOT (iPad14,5)"];
+            [self appendStage:@"3/3  ROOT (iPad14,5/6)"];
             int rootStatus = KRWIPad145EscalateToRoot(logger);
             [self appendStage:rootStatus == KRWStatusOK ? @"ROOT PASS" : @"ROOT FAIL"];
             if (rootStatus != KRWStatusOK) {

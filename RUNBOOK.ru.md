@@ -1,9 +1,12 @@
-# Terminus для iPad Pro 12.9" 6-го поколения (M2, `iPad14,5`) — 27.0.1 / 24A446
+# Terminus для iPad Pro 12.9" 6-го поколения (M2, `iPad14,5` / `iPad14,6`) — 27.0.1 / 24A446
 
-Рабочее дерево собрано из Terminus PR #42 (`feat/ipad14,5-24a446`), устройство
-`iPad14,5`, сборка `24A446` (xnu-13432.2.10~2). Здесь только права на чтение/запись
-ядра (KRW) через ANE-баг, без SPTM-байпаса и без персистентности: после перезагрузки
-эксплойт запускается заново вручную.
+Рабочее дерево собрано из Terminus PR #42 (`feat/ipad14,5-24a446`), устройства
+`iPad14,5` (Wi-Fi) и `iPad14,6` (Wi-Fi + Cellular, `J621AP`, подтверждён на
+подключённом планшете), сборка `24A446` (xnu-13432.2.10~2). Оба устройства
+используют один и тот же `kernelcache.release.ipad14` (sha384
+`6f885db5…a7c0ad69fededbeab20e5fdbf2931e8a6` по BuildManifest). Здесь только
+права на чтение/запись ядра (KRW) через ANE-баг, без SPTM-байпаса и без
+персистентности: после перезагрузки эксплойт запускается заново вручную.
 
 ## Окно обновлений — не пропустить
 
@@ -20,14 +23,16 @@
 Из корня рабочей папки (`C:\Users\Farizz\Documents\Ipad`):
 
 ```
-tools\python\python.exe tools\verify_ipad14_5.py --terminus terminus
+tools\python\python.exe tools\verify_ipad14_5.py --terminus terminus --device "iPad14,5"
+tools\python\python.exe tools\verify_ipad14_5.py --terminus terminus --device "iPad14,6"
 tools\python\python.exe terminus\tests\audit_static.py
 ```
 
-`verify_ipad14_5.py` сверяет `device_profiles/ipad14,5-24a446.json`,
-`sources/krw/target_profile.m` и `resources/*.hwx` с точным kernelcache из IPSW,
-заново выводит адреса через `tools/target_profile.py` и воспроизводит записанное
-доказательство KASLR/KREAD. Оба скрипта должны выдать `PASS`.
+`verify_ipad14_5.py` сверяет `device_profiles/ipad14,5-24a446.json` /
+`device_profiles/ipad14,6-24a446.json`, `sources/krw/target_profile.m` и
+`resources/*.hwx` с точным kernelcache из IPSW, заново выводит адреса через
+`tools/target_profile.py` и воспроизводит записанное доказательство KASLR/KREAD.
+Все три команды должны выдать `PASS`.
 
 Что проверено статически (записано в профиле):
 - `static_kernel_base 0xfffffe000700c000`, `image_size 0x4868000`,
@@ -65,8 +70,9 @@ Kernelcache: перед сборкой можно скачать точный о
 `python3 scripts/fetch-kernelcache.py` (23 296 892 Б, SHA-256
 `8532b3a9…29d2850`, Range-запросы к IPSW Apple, каталог `kernelcache/` в
 git не попадает). Если файл `kernelcache/ipad14,5-24A446.im4p` на месте,
-скрипт сборки кладёт его в бандл как `kernelcache.ipad14,5-24A446` —
-приложение работает без сети. Отключить: `BUNDLE_KERNELCACHE=0`. Подменить:
+скрипт сборки кладёт его в бандл как `kernelcache.ipad14,5-24A446` и
+`kernelcache.ipad14,6-24A446` — приложение работает без сети на обеих моделях.
+Отключить: `BUNDLE_KERNELCACHE=0`. Подменить:
 `KERNELCACHE_IM4P=/path/to/file bash scripts/build-unsigned.sh`.
 
 ### Вариант B — GitHub Actions
@@ -117,10 +123,11 @@ iPad.
 `--krw-proof`, `--fast-bulk-rw-proof`. `--auto --root` — автоматически прогнать
 тесты и сразу поднять root.
 
-## ROOT (iPad14,5)
+## ROOT (iPad14,5/6)
 
-Вторая кнопка **ROOT (iPad14,5)** делает root для текущего процесса через уже
-открытую KRW-сессию (только `hw.machine == iPad14,5` и `kern.osversion == 24A446`):
+Вторая кнопка **ROOT (iPad14,5/6)** делает root для текущего процесса через уже
+открытую KRW-сессию (`hw.machine` = `iPad14,5` или `iPad14,6`, `kern.osversion`
+= `24A446`):
 
 - идёт по `allproc` → находит свой `proc` по `p_pid` → `p_ro` → `p_ucred`;
 - сверяет живые значения `cr_uid`/`cr_ruid`/`cr_svuid` (и `gid`) с `getuid()`/`getgid()`
@@ -141,9 +148,9 @@ MATCH`, `KRW_API ROOT PASS uid=0 euid=0 ...`. Всё живёт до перез�
 | `src/main.m` | UI приложения, `--auto`, прогон тестов KRW |
 | `sources/krw/` | эксплойт ANE, профили, HWX-транспорт, KREAD/KWRITE |
 | `sources/kaslr/` | резолвер KASLR slide (freed-page LZFSE) |
-| `device_profiles/ipad14,5-24a446.json` | доказательная запись профиля |
+| `device_profiles/ipad14,5-24a446.json`, `ipad14,6-24a446.json` | доказательные записи профилей |
 | `resources/*.hwx` | ANE-карриеры (read/write/zero) |
-| `kernelcache/ipad14,5-24A446.im4p` | локальный кэш точного образа (в git не входит, CI качает сам) |
+| `kernelcache/ipad14,5-24A446.im4p` | локальный кэш точного образа (в git не входит, CI качает сам; кладётся в бандл под оба id) |
 | `scripts/build-unsigned.sh` | сборка неподписанного IPA на macOS |
 | `scripts/fetch-kernelcache.py` | выкачка точного kernelcache из IPSW по Range |
 | `.github/workflows/build-unsigned.yml` | сборка IPA в GitHub Actions |
@@ -152,6 +159,6 @@ MATCH`, `KRW_API ROOT PASS uid=0 euid=0 ...`. Всё живёт до перез�
 ## Ограничения текущего этапа
 
 - Terminus даёт только KRW. Демо (`demo/`) — RemoteCall для iPhone; цели для
-  `iPad14,5` там нет, на iPad его запускать нечего.
+  `iPad14,5` / `iPad14,6` там нет, на iPad его запускать нечего.
 - Загрузчик твиков, Sileo-совместимый менеджер `.deb` и установка неподписанных
   IPA поверх KRW — следующие слои, пока не реализованы.

@@ -42,9 +42,10 @@ static BOOL SysctlEquals(const char *name, const char *expected)
     return strcmp(value, expected) == 0;
 }
 
-BOOL KRWIPad145ProfileMatches(void)
+BOOL KRWIPad14RootProfileMatches(void)
 {
-    return SysctlEquals("hw.machine", "iPad14,5") &&
+    return (SysctlEquals("hw.machine", "iPad14,5") ||
+            SysctlEquals("hw.machine", "iPad14,6")) &&
            SysctlEquals("kern.osversion", "24A446");
 }
 
@@ -180,8 +181,8 @@ static BOOL FindProc(uint64_t allproc, pid_t wanted, uint64_t *out,
 
 int KRWIPad145EscalateToRoot(krw_log_block_t logger)
 {
-    if (!KRWIPad145ProfileMatches()) {
-        Emit(logger, @"ROOT skipped: profile is not iPad14,5/24A446");
+    if (!KRWIPad14RootProfileMatches()) {
+        Emit(logger, @"ROOT skipped: profile is not iPad14,5/14,6 on 24A446");
         return KRWStatusInvalidArgument;
     }
     if (!krw_is_ready()) {
