@@ -2,6 +2,7 @@
 #import "duo_milestone.h"
 #import "offsets_24a94425.h"
 #import "krw.h"
+#import "TCVirtualFS.h"
 
 #import <arpa/inet.h>
 #import <errno.h>
@@ -1171,6 +1172,16 @@ complete:;
 }
 
 void RCDuoWorkerIOServer(void) {
+    // The worker runs in the detached watcher process; keep its stderr
+    // (script phase signatures, stack slots, KRW statuses) in TweakCore's
+    // log directory so failures after the watcher.log handoff stay visible.
+    NSString *workerLogPath = [TCVirtualFS.shared.rootPath
+        stringByAppendingPathComponent:@"Logs/worker.log"];
+    FILE *workerLog = fopen(workerLogPath.fileSystemRepresentation, "a");
+    if (workerLog) {
+        dup2(fileno(workerLog), STDERR_FILENO);
+        fclose(workerLog);
+    }
     uint8_t token[16] = {0};
     if (!RCIOParseToken(token) ||
         !krw_duo_remotecall_milestone_is_supported()) {
@@ -1333,21 +1344,12 @@ void RCDuoWorkerIOServer(void) {
                 break;
             case RCDuoWorkerOpReadSessionBegin:
                 if (!request.address && !request.value && !request.length) {
-                    // TCKernel keeps the process-wide bulk session open for
-                    // its own fast reads. The Duo worker shares that gContext,
-                    // so borrowing an already-open session is valid and must
-                    // not fail with "already open" (the previous behavior
-                    // aborted SpringBoard hook injection before discovery).
-                    if (krw_bulk_session_active()) {
-                        reply.status = KRWStatusOK;
+                    // TCInjector hands TCKernel's bulk session over before the
+                    // Duo session starts, so the worker opens and owns it here.
+                    reply.status = krw_kread_bulk_session_begin();
+                    if (reply.status == KRWStatusOK) {
                         bulkSessionActive = YES;
-                        bulkSessionOwned = NO;
-                    } else {
-                        reply.status = krw_kread_bulk_session_begin();
-                        if (reply.status == KRWStatusOK) {
-                            bulkSessionActive = YES;
-                            bulkSessionOwned = YES;
-                        }
+                        bulkSessionOwned = YES;
                     }
                 }
                 break;

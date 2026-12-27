@@ -21,6 +21,24 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         userInfo:@{NSLocalizedDescriptionKey: message ?: @"injection failed"}];
 }
 
+static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
+    if (!handedBulkToDuo) return;
+    // The worker's TRO script opens and closes the same gContext session.
+    // Wait briefly for a failed/aborted worker to release it, then give the
+    // session back to TCKernel for its fast process reads.
+    for (int i = 0; i < 20 && krw_bulk_session_active(); ++i) {
+        usleep(10000);
+    }
+    if (!krw_bulk_session_active()) {
+        int status = krw_kread_bulk_session_begin();
+        if (status != KRWStatusOK) {
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"Bulk session restore failed: %@",
+                krw_last_error() ?: @"unknown"]);
+        }
+    }
+}
+
 @implementation TCInjector
 
 + (instancetype)shared {
@@ -126,6 +144,25 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         if (error) *error = operationError;
         return NO;
     }
+    // Duo's worker and its TRO script own the process-wide bulk read session
+    // for the lifetime of the remote-call session. Hand TCKernel's session
+    // over before the first worker op or the TRO script's begin fails with
+    // "a bulk kernel read session is already open".
+    BOOL handedBulkToDuo = NO;
+    if (krw_bulk_session_active()) {
+        int handoffStatus = krw_kread_bulk_session_end();
+        if (handoffStatus != KRWStatusOK) {
+            NSString *handoffError = krw_last_error() ?: @"unknown";
+            krw_duo_detach_worker_io();
+            RCDuoWorkerIOClose(&io);
+            if (error) *error = TCInjectError(8, [NSString stringWithFormat:
+                @"could not hand the bulk session to the Duo worker: %@",
+                handoffError]);
+            return NO;
+        }
+        handedBulkToDuo = YES;
+        TCTweakCoreWatcherLog(@"Bulk session handed to the Duo worker");
+    }
     __block BOOL started = NO;
     // Keep the Duo session on a dedicated thread so its exception loop can
     // stay decoupled from the caller and be stopped cleanly afterwards.
@@ -143,6 +180,7 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     if (!started) {
         krw_duo_detach_worker_io();
         RCDuoWorkerIOClose(&io);
+        TCRestoreKernelBulkSession(handedBulkToDuo);
         if (error) *error = startError ?: TCInjectError(5, @"target executor session failed");
         return NO;
     }
@@ -171,6 +209,7 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         RCDuoWorkerIOQuiesce(&io, NULL);
         RCDuoWorkerIOClose(&io);
     }
+    TCRestoreKernelBulkSession(handedBulkToDuo);
     if (!ok) {
         NSString *failure = operationError.localizedDescription ?: @"injection failed";
         TCTweakCoreWatcherLog([NSString stringWithFormat:
