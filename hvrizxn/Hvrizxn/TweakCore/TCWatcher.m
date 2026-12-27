@@ -167,7 +167,19 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         if (![k start:&error]) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"exploit failed"];
         NSError *hookError = nil;
-        if (![TCInjector.shared ensureSpringBoardHook:&hookError]) {
+        BOOL hooked = NO;
+        for (int attempt = 1; attempt <= 4; ++attempt) {
+            hookError = nil;
+            if ([TCInjector.shared ensureSpringBoardHook:&hookError]) {
+                hooked = YES;
+                break;
+            }
+            if (hookError.code != 20 || attempt == 4) break;
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"SpringBoard lookup attempt %d missed; retrying", attempt]);
+            usleep(500000);
+        }
+        if (!hooked) {
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"SpringBoard hook deferred: %@", hookError.localizedDescription]);
         }

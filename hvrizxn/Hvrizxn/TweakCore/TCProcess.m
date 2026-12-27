@@ -1,6 +1,9 @@
 #import "TCProcess.h"
 #import "TCKernel.h"
+#import "TCWatcher.h"
+#import "krw.h"
 #import "offsets_24a94425.h"
+#import <unistd.h>
 
 // Per-device offsets come from the same KRWDuoRemoteCallOffsets table that
 // drives the Duo executor (Terminus/TweakCore profile). No machine-specific
@@ -33,6 +36,32 @@ typedef struct {
     uint64_t startMicroseconds;
 } TCProcBSDInfo;
 
+// A bulk-route read can transiently fail right after the session opens; a
+// failure used to surface as a silent zero (process walk truncated, then
+// "SpringBoard is not running"). Retry once, then try one clean read with
+// the bulk session temporarily closed and reopened.
+static BOOL TCProcRead(TCKernel *kernel, uint64_t address, void *buffer,
+                       size_t size) {
+    if ([kernel readAddress:address buffer:buffer size:size]) return YES;
+    usleep(20000);
+    if ([kernel readAddress:address buffer:buffer size:size]) return YES;
+    if (krw_bulk_session_active()) {
+        if (krw_kread_bulk_session_end() == KRWStatusOK) {
+            BOOL ok = [kernel readAddress:address buffer:buffer size:size];
+            NSString *readError = krw_last_error();
+            int begin = krw_kread_bulk_session_begin();
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCProcess clean-read fallback addr=0x%llx size=%zu ok=%d err=%@ bulk_rebegin=%d",
+                address, size, ok, readError ?: @"none", begin]);
+            if (ok) return YES;
+        }
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCProcess read failed addr=0x%llx size=%zu err=%@",
+        address, size, krw_last_error() ?: @"unknown"]);
+    return NO;
+}
+
 @implementation TCProcessInfo
 @end
 
@@ -60,8 +89,8 @@ typedef struct {
     const KRWDuoRemoteCallOffsets *o = [self offsets];
     if (!o) return @"";
     char name[17] = {0};
-    if (![TCKernel.shared readAddress:proc + o->proc_name
-                               buffer:name size:sizeof(name) - 1])
+    if (!TCProcRead(TCKernel.shared, proc + o->proc_name,
+                    name, sizeof(name) - 1))
         return @"";
     return [NSString stringWithUTF8String:name] ?: @"";
 }
@@ -80,23 +109,52 @@ typedef struct {
     TCKernel *kernel = TCKernel.shared;
     const KRWDuoRemoteCallOffsets *o = [self offsets];
     uint64_t head = self.allprocAddress;
-    if (!kernel.ready || !head || !o) return out;
-    uint64_t proc = [kernel read64OrZero:head];
+    if (!kernel.ready || !head || !o) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCProcess walk skipped ready=%d head=0x%llx offsets=%d",
+            kernel.ready, head, o != NULL]);
+        return out;
+    }
+    uint64_t proc = 0;
+    if (!TCProcRead(kernel, head, &proc, sizeof(proc))) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCProcess allproc read failed head=0x%llx", head]);
+        return out;
+    }
+    unsigned seen = 0;
     for (unsigned i = 0; proc && i < 4096; ++i) {
-        uint32_t pid = [kernel read32OrZero:proc + o->proc_pid];
-        if (pid > 1) {
+        seen++;
+        uint32_t pid = 0;
+        if (TCProcRead(kernel, proc + o->proc_pid, &pid, sizeof(pid)) &&
+            pid > 1) {
             TCProcessInfo *info = [TCProcessInfo new];
             info.pid = (pid_t)pid;
             info.procAddress = proc;
             info.taskAddress = proc + o->proc_task;
             info.name = [self nameAtProc:proc];
             info.uid = [self uidForPID:(pid_t)pid];
-            if ([self isAllowedTarget:info]) [out addObject:info];
+            BOOL allowed = [self isAllowedTarget:info];
+            if ([info.name isEqualToString:@"SpringBoard"]) {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"TCProcess SpringBoard pid=%u proc=0x%llx uid=%u allowed=%d",
+                    pid, proc, (unsigned)info.uid, allowed]);
+            }
+            if (allowed) [out addObject:info];
         }
-        uint64_t next = [kernel read64OrZero:proc + o->proc_list_next];
+        uint64_t next = 0;
+        if (!TCProcRead(kernel, proc + o->proc_list_next,
+                        &next, sizeof(next))) {
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCProcess next read failed proc=0x%llx", proc]);
+            break;
+        }
         if (!next || next == proc) break;
         proc = next;
     }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCProcess walk done head=0x%llx first=0x%llx seen=%u allowed=%lu",
+        head, out.count ? ((TCProcessInfo *)out.firstObject).procAddress : 0,
+        seen, (unsigned long)out.count]);
     return out;
 }
 
@@ -105,10 +163,12 @@ typedef struct {
     const KRWDuoRemoteCallOffsets *o = [self offsets];
     uint64_t head = self.allprocAddress;
     if (!kernel.ready || !head || !o || pid <= 1) return nil;
-    uint64_t proc = [kernel read64OrZero:head];
+    uint64_t proc = 0;
+    if (!TCProcRead(kernel, head, &proc, sizeof(proc))) return nil;
     for (unsigned i = 0; proc && i < 4096; ++i) {
-        uint32_t found = [kernel read32OrZero:proc + o->proc_pid];
-        if ((pid_t)found == pid) {
+        uint32_t found = 0;
+        if (TCProcRead(kernel, proc + o->proc_pid, &found, sizeof(found)) &&
+            (pid_t)found == pid) {
             TCProcessInfo *info = [TCProcessInfo new];
             info.pid = pid;
             info.procAddress = proc;
@@ -117,7 +177,10 @@ typedef struct {
             info.uid = [self uidForPID:pid];
             return info;
         }
-        uint64_t next = [kernel read64OrZero:proc + o->proc_list_next];
+        uint64_t next = 0;
+        if (!TCProcRead(kernel, proc + o->proc_list_next,
+                        &next, sizeof(next)))
+            break;
         if (!next || next == proc) break;
         proc = next;
     }
@@ -125,9 +188,13 @@ typedef struct {
 }
 
 - (nullable TCProcessInfo *)processNamed:(NSString *)name {
-    for (TCProcessInfo *info in [self mobileProcesses]) {
+    NSArray<TCProcessInfo *> *all = [self mobileProcesses];
+    for (TCProcessInfo *info in all) {
         if ([info.name isEqualToString:name]) return info;
     }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCProcess name lookup failed name=%@ allowed=%lu",
+        name, (unsigned long)all.count]);
     return nil;
 }
 
@@ -142,12 +209,14 @@ typedef struct {
         ]];
     });
     if ([forbidden containsObject:process.name]) return NO;
+    // SpringBoard is always the mobile UI host; never drop it because
+    // proc_pidinfo returned an unexpected uid on a new build.
+    if ([process.name isEqualToString:@"SpringBoard"]) return YES;
     // Root daemons are never TweakCore targets.
     if (process.uid != (uid_t)-1) return process.uid == 501;
     // If proc_pidinfo could not describe the process, only known mobile
     // front-end processes are admitted.
-    return [process.name isEqualToString:@"SpringBoard"] ||
-           [process.name isEqualToString:@"Preferences"];
+    return [process.name isEqualToString:@"Preferences"];
 }
 
 @end
