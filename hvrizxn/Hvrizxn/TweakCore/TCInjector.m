@@ -6,6 +6,7 @@
 #import "TCWatcher.h"
 #import "duo_milestone.h"
 #import "duo_worker_io.h"
+#import "TCCSBlob.h"
 #import "krw.h"
 #import <signal.h>
 #import <dispatch/dispatch.h>
@@ -122,6 +123,17 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
         return NO;
     }
 
+    // Give the dylib a forged, writable "platform binary" cs_blob so AMFI's
+    // library-validation check accepts it inside a platform target. Restored
+    // after the remote dlopen attempt.
+    NSString *csSummary = nil;
+    NSError *csError = nil;
+    BOOL csPrepared = TCCSBlobPrepareFakePlatformForDylib(path, &csSummary, &csError);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"CSBLOB prepare %@: %@", csPrepared ? @"OK" : @"FAILED",
+        csPrepared ? (csSummary ?: @"") :
+            (csError.localizedDescription ?: @"unknown")]);
+
     // The worker server is one-shot by design; give each injection its own
     // authenticated foreground worker thread.
     RCDuoWorkerIOPrepareLocalToken();
@@ -133,11 +145,13 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
     RCDuoWorkerIO io = {.fd = -1};
     NSError *operationError = nil;
     if (!RCDuoWorkerIOConnect(&io, NULL, &operationError)) {
+        if (csPrepared) TCCSBlobRestore();
         if (error) *error = operationError;
         return NO;
     }
     if (!krw_duo_attach_worker_io(&io, &operationError)) {
         RCDuoWorkerIOClose(&io);
+        if (csPrepared) TCCSBlobRestore();
         if (error) *error = operationError;
         return NO;
     }
@@ -152,6 +166,7 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
             NSString *handoffError = krw_last_error() ?: @"unknown";
             krw_duo_detach_worker_io();
             RCDuoWorkerIOClose(&io);
+            if (csPrepared) TCCSBlobRestore();
             if (error) *error = TCInjectError(8, [NSString stringWithFormat:
                 @"could not hand the bulk session to the Duo worker: %@",
                 handoffError]);
@@ -178,6 +193,7 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
         krw_duo_detach_worker_io();
         RCDuoWorkerIOClose(&io);
         TCRestoreKernelBulkSession(handedBulkToDuo);
+        if (csPrepared) TCCSBlobRestore();
         if (error) *error = startError ?: TCInjectError(5, @"target executor session failed");
         return NO;
     }
@@ -247,6 +263,7 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
         RCDuoWorkerIOClose(&io);
     }
     TCRestoreKernelBulkSession(handedBulkToDuo);
+    if (csPrepared) TCCSBlobRestore();
     if (!ok) {
         NSString *failure = operationError.localizedDescription ?: @"injection failed";
         TCTweakCoreWatcherLog([NSString stringWithFormat:
