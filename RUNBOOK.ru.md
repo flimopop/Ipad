@@ -114,7 +114,25 @@ iPad.
 5. После перезагрузки KRW пропадает — снова открыть Terminus и нажать Run.
 
 Полезные флаги: `--kaslr-only` (только вычислить slide и закэшировать на бут),
-`--krw-proof`, `--fast-bulk-rw-proof`.
+`--krw-proof`, `--fast-bulk-rw-proof`. `--auto --root` — автоматически прогнать
+тесты и сразу поднять root.
+
+## ROOT (iPad14,5)
+
+Вторая кнопка **ROOT (iPad14,5)** делает root для текущего процесса через уже
+открытую KRW-сессию (только `hw.machine == iPad14,5` и `kern.osversion == 24A446`):
+
+- идёт по `allproc` → находит свой `proc` по `p_pid` → `p_ro` → `p_ucred`;
+- сверяет живые значения `cr_uid`/`cr_ruid`/`cr_svuid` (и `gid`) с `getuid()`/`getgid()`
+  до любой записи — при несовпадении ничего не пишет, а печатает скан смещений;
+- обнуляет uid/gid в своём `ucred` (с сохранением соседних полей в тех же qword);
+- если раскладка не совпала — запасной путь: подставляет указатель на `ucred`
+  процесса `launchd` (pid 1) в свой `proc_ro+0x30`.
+
+Ожидаемые строки в логе: `ROOT uid layout check: MATCH`, `ROOT gid layout check:
+MATCH`, `KRW_API ROOT PASS uid=0 euid=0 ...`. Всё живёт до перезагрузки.
+
+Первый запуск нового IPA с кнопкой: релиз `unsigned-5f51fc9`.
 
 ## Что в дереве
 
