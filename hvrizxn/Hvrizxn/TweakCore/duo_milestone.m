@@ -9160,6 +9160,11 @@ static BOOL RCDuoTimingEnabled(void) {
     return enabled == 1;
 }
 
+/* general-session call-address may target a non-shared-cache address (e.g.
+ * an anonymous XNU_USER_DEBUG page we just made executable). In that mode
+ * the function address is passed through verbatim instead of being slid. */
+static _Thread_local BOOL gRCDuoRawFunctionAddress = NO;
+
 static BOOL RCDuoRemoteDispatch(
     RCDuoPACSigner *signer, uint64_t targetThread,
     uint64_t targetOriginalOptions, mach_port_t exceptionPort,
@@ -9178,7 +9183,14 @@ static BOOL RCDuoRemoteDispatch(
     }
 
     uint64_t targetFunction = 0;
-    if (!RCDuoTranslateSharedCacheAddress(
+    if (gRCDuoRawFunctionAddress) {
+        if (function > kDuoUserVAMask || (function & 3)) {
+            if (error) *error = RCError(164, [NSString stringWithFormat:
+                @"raw function address was invalid for %@", label]);
+            return NO;
+        }
+        targetFunction = function;
+    } else if (!RCDuoTranslateSharedCacheAddress(
             signer, function, YES, &targetFunction, error, label)) {
         return NO;
     }
@@ -10648,10 +10660,12 @@ static BOOL RCDuoGeneralSessionLoop(
                 break;
             }
             case RCDuoGeneralCommandCallAddress:
+                gRCDuoRawFunctionAddress = YES;
                 ok = RCDuoRemoteDispatch(signer, targetThread,
                     targetOriginalOptions, exceptionPort, pending,
                     pendingActive, address, args, 8, NULL, 0, &result, logger,
                     &commandError, @"general-session:call-address");
+                gRCDuoRawFunctionAddress = NO;
                 break;
             case RCDuoGeneralCommandRead:
                 ok = RCDuoGeneralReadTarget(signer, targetThread,
