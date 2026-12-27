@@ -24,14 +24,13 @@ BUNDLED_NAME="kernelcache.$PROFILE_ID"
 rm -rf "$OUT" "$BUILD/ipa" "$BUILD/Terminus-unsigned.ipa"
 mkdir -p "$OUT" "$BUILD/ipa"
 
-# In CI, pick the newest installed Xcode; the project targets iOS 27.0.
-if [ "${CI:-}" = "true" ] && [ -d /Applications ]; then
-    newest="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
-    if [ -n "$newest" ]; then
-        sudo xcode-select -s "$newest/Contents/Developer"
-    fi
+# The active Xcode (xcode-select) is used. Override with XCODE_APP=/Applications/Xcode_27.1.app
+# or DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer.
+if [ -n "${XCODE_APP:-}" ]; then
+    export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
 fi
 xcodebuild -version
+xcodebuild -showsdks | grep -E 'iphoneos[0-9]' || true
 
 xcodebuild -project "$ROOT/Terminus.xcodeproj" \
     -target Terminus \

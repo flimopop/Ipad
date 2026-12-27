@@ -52,11 +52,14 @@ tools\python\python.exe terminus\tests\audit_static.py
 bash scripts/build-unsigned.sh
 ```
 
-Результат: `build/Terminus-unsigned.ipa` (arm64e, без подписи). Локально скрипт
-использует Xcode, выбранный через `xcode-select` (нужен Xcode 27 с SDK iOS 27);
-в GitHub Actions сам переключается на самый свежий установленный
-`/Applications/Xcode*.app`. Скрипт проверяет наличие всех `.hwx` в бандле и
-упаковывает IPA.
+Результат: `build/Terminus-unsigned.ipa` (arm64e, без подписи). Используется
+активный Xcode (выбранный через `xcode-select`); переопределить можно
+`XCODE_APP=/Applications/Xcode_27.1.app` или `DEVELOPER_DIR=…`. Нужен **Xcode 27
+с SDK iOS 27**: на Xcode 26.6 (SDK 26.5) сборка падает на `_Static_assert`
+`vm_statistics64` в `krw.m` — в SDK 26.5 другой размер этого типа, а ядро
+27.0.1 считает по раскладке 0x1a0/104 поля. В GitHub Actions workflow сам
+переключается на раннер `xcode-27` (Xcode 27.1 по умолчанию). Скрипт проверяет
+наличие всех `.hwx` в бандле и упаковывает IPA.
 
 Kernelcache: перед сборкой можно скачать точный образ
 `python3 scripts/fetch-kernelcache.py` (23 296 892 Б, SHA-256

@@ -6,7 +6,9 @@ on:
 
 jobs:
   ipa:
-    runs-on: macos-latest
+    # Xcode 27 with the iOS 27 SDK; macos-latest only ships Xcode 26.6 and the
+    # 26.5 SDK, whose vm_statistics64 does not match the iOS 27 kernel layout.
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
 
