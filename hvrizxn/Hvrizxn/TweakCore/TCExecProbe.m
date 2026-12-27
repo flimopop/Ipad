@@ -23,11 +23,12 @@ extern int mach_vm_protect(uint32_t target_task, uint64_t address,
  *   +0x08 links.next (packed/PAC-signed 42-bit heap pointer)
  *   +0x10 vme_start
  *   +0x18 vme_end
- *   +0x38 vm_map_entry flags (u32):
+ *   +0x38 vm_map_entry flags (u32), verified against 24A446 disassembly
+ *   (vm_map_protect @ 0xfffffe000abceba0 and vm_map_entry_cs_associate):
  *          bits  4..6  protection
  *          bits  8..11 max_protection
- *          bit  20     csm_associated
- *          bit  24     vme_xnu_user_debug
+ *          bit  19     0x00080000 csm_associated
+ *          bit  23     0x00800000 vme_xnu_user_debug
  *   vm_map header: +0x00 links.next (first entry), +0x28 nentries
  *
  * An anonymous page faulted through an entry with vme_xnu_user_debug set is
@@ -45,8 +46,8 @@ enum {
     EPFlagProtMask = 0x70,
     EPFlagMaxProtShift = 8,
     EPFlagMaxProtMask = 0xf00,
-    EPFlagCSMAssociated = 0x00100000,
-    EPFlagXNUUserDebug = 0x01000000,
+    EPFlagCSMAssociated = 0x00080000,
+    EPFlagXNUUserDebug = 0x00800000,
     EPTaskMapOffset = 0x28,
     EPProcROOffset = 0x18,
     EPProcROTaskOffset = 0x08,
@@ -391,6 +392,14 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"TCVMPROBE REMOTE mach_vm_protect ok=%d kr=0x%x",
         haveMachResult, (unsigned)kr]);
+    uint64_t postWord = 0;
+    if (EPRead(kernel, entry + EPEntryFlagsOffset, &postWord,
+               sizeof(postWord))) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE REMOTE post-protect entry=0x%llx %@",
+            (unsigned long long)entry,
+            EPDescribeFlags((uint32_t)(postWord & 0xffffffffULL))]);
+    }
     if (!haveMachResult || kr != KERN_SUCCESS) {
         uint64_t mpArgs[8] = {va, 0x4000,
             VM_PROT_READ | VM_PROT_EXECUTE, 0, 0, 0, 0, 0};
