@@ -17,5 +17,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 FOUNDATION_EXPORT BOOL TCTweakCoreIsWatcherInvocation(void);
 FOUNDATION_EXPORT void TCTweakCoreRunWatcherIfRequested(void);
+FOUNDATION_EXPORT void TCTweakCoreWatcherLog(NSString *line);
 
 NS_ASSUME_NONNULL_END

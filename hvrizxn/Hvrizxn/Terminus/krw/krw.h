@@ -72,6 +72,8 @@ FOUNDATION_EXPORT int krw_kreadbuf(uint64_t kaddr,
 /// Unavailable on the 24B156 socket targets after carrier setup.
 FOUNDATION_EXPORT int krw_kread_bulk_session_begin(void);
 FOUNDATION_EXPORT int krw_kread_bulk_session_end(void);
+/// True while the process-wide acknowledged bulk cache session is open.
+FOUNDATION_EXPORT BOOL krw_bulk_session_active(void);
 /// Exact aligned-qword store observed through an open bulk session.
 /// Unavailable on the 24B156 socket targets after carrier setup.
 FOUNDATION_EXPORT int krw_kwrite64_observed(uint64_t kaddr, uint64_t value);

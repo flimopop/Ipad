@@ -3,6 +3,7 @@
 #import "TCProcess.h"
 #import "TCVirtualFS.h"
 #import "TCDeb.h"
+#import "TCWatcher.h"
 #import "duo_milestone.h"
 #import "duo_worker_io.h"
 #import "krw.h"
@@ -132,7 +133,10 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     __block NSError *startError = nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         started = krw_duo_general_session_start(
-            ^(NSString *line) { if (logBlock) logBlock(line); }, &startError);
+            ^(NSString *line) {
+                TCTweakCoreWatcherLog(line);
+                if (logBlock) logBlock(line);
+            }, &startError);
         dispatch_semaphore_signal(sem);
     });
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
@@ -168,11 +172,17 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         RCDuoWorkerIOClose(&io);
     }
     if (!ok) {
+        NSString *failure = operationError.localizedDescription ?: @"injection failed";
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"Injection FAILED %@ into %@ (%d): %@",
+            path.lastPathComponent, proc.name, pid, failure]);
         if (error) *error = operationError ?: TCInjectError(7, @"injection failed");
         return NO;
     }
-    if (logBlock) logBlock([NSString stringWithFormat:@"Injected %@ into %@ (%d)",
-        path.lastPathComponent, proc.name, pid]);
+    NSString *done = [NSString stringWithFormat:@"Injected %@ into %@ (%d)",
+        path.lastPathComponent, proc.name, pid];
+    TCTweakCoreWatcherLog(done);
+    if (logBlock) logBlock(done);
     return YES;
 }
 
@@ -217,7 +227,12 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         if (error) *error = TCInjectError(21, @"SpringBoard hook dylib is missing");
         return NO;
     }
-    return [self injectDylibAtPath:hook intoPID:sb.pid logBlock:nil error:error];
+    BOOL ok = [self injectDylibAtPath:hook intoPID:sb.pid logBlock:nil error:error];
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"SpringBoard hook %@ pid=%d%@%@", ok ? @"OK" : @"FAILED", sb.pid,
+        ok ? @"" : @" error=",
+        ok ? @"" : ((error && *error) ? (*error).localizedDescription : @"unknown")]);
+    return ok;
 }
 
 - (BOOL)tcRespring {

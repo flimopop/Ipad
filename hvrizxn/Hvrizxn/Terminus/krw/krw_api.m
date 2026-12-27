@@ -386,6 +386,16 @@ int krw_kread_bulk_session_begin(void) {
     }
 }
 
+BOOL krw_bulk_session_active(void) {
+    NSRecursiveLock *lock = GlobalLock();
+    [lock lock];
+    @try {
+        return gContext ? [gContext isBulkReadSessionActive] : NO;
+    } @finally {
+        [lock unlock];
+    }
+}
+
 int krw_kread_bulk_session_end(void) {
     uint64_t start = mach_absolute_time();
     NSRecursiveLock *lock = GlobalLock();

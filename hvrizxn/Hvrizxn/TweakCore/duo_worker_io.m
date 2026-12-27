@@ -1245,6 +1245,7 @@ void RCDuoWorkerIOServer(void) {
     BOOL usedCarrier = NO;
     BOOL terminalScript = NO;
     BOOL bulkSessionActive = NO;
+    BOOL bulkSessionOwned = NO;
     for (;;) {
         RCDuoWorkerRequest request = {0};
         if (!RCIOTransfer(client, &request, sizeof(request), NO)) break;
@@ -1332,16 +1333,36 @@ void RCDuoWorkerIOServer(void) {
                 break;
             case RCDuoWorkerOpReadSessionBegin:
                 if (!request.address && !request.value && !request.length) {
-                    reply.status = krw_kread_bulk_session_begin();
-                    if (reply.status == KRWStatusOK)
+                    // TCKernel keeps the process-wide bulk session open for
+                    // its own fast reads. The Duo worker shares that gContext,
+                    // so borrowing an already-open session is valid and must
+                    // not fail with "already open" (the previous behavior
+                    // aborted SpringBoard hook injection before discovery).
+                    if (krw_bulk_session_active()) {
+                        reply.status = KRWStatusOK;
                         bulkSessionActive = YES;
+                        bulkSessionOwned = NO;
+                    } else {
+                        reply.status = krw_kread_bulk_session_begin();
+                        if (reply.status == KRWStatusOK) {
+                            bulkSessionActive = YES;
+                            bulkSessionOwned = YES;
+                        }
+                    }
                 }
                 break;
             case RCDuoWorkerOpReadSessionEnd:
                 if (!request.address && !request.value && !request.length) {
-                    reply.status = krw_kread_bulk_session_end();
-                    if (reply.status == KRWStatusOK)
-                        bulkSessionActive = NO;
+                    if (!bulkSessionOwned) {
+                        // Keep TCKernel's borrowed session alive.
+                        reply.status = KRWStatusOK;
+                    } else {
+                        reply.status = krw_kread_bulk_session_end();
+                        if (reply.status == KRWStatusOK) {
+                            bulkSessionActive = NO;
+                            bulkSessionOwned = NO;
+                        }
+                    }
                 }
                 break;
             case RCDuoWorkerOpClose:
@@ -1361,11 +1382,13 @@ void RCDuoWorkerIOServer(void) {
         if (!RCIOTransfer(client, &reply, sizeof(reply), YES)) break;
         if (request.operation == RCDuoWorkerOpClose) break;
     }
-    int sessionEnd = krw_kread_bulk_session_end();
-    if (sessionEnd != KRWStatusOK) {
-        fprintf(stderr,
-            "RC DUO WORKER_IO final_read_session_end=%d error=%s\n",
-            sessionEnd, krw_last_error().UTF8String ?: "unknown");
+    if (bulkSessionOwned) {
+        int sessionEnd = krw_kread_bulk_session_end();
+        if (sessionEnd != KRWStatusOK) {
+            fprintf(stderr,
+                "RC DUO WORKER_IO final_read_session_end=%d error=%s\n",
+                sessionEnd, krw_last_error().UTF8String ?: "unknown");
+        }
     }
     if (usedCarrier && !terminalScript) {
         int drain = krw_transport_quiesce(180000);
