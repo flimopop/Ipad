@@ -1,7 +1,9 @@
+#import "ipad14_5_root.h"
 #import "krw.h"
 
 #import <UIKit/UIKit.h>
 #import <sys/sysctl.h>
+#import <unistd.h>
 
 static NSString *SystemValue(const char *name)
 {
@@ -20,10 +22,14 @@ static NSString *SystemValue(const char *name)
 @interface TerminusViewController : UIViewController
 @property(nonatomic) UITextView *output;
 @property(nonatomic) UIButton *runButton;
+@property(nonatomic) UIButton *rootButton;
 @property(nonatomic) NSMutableArray<NSString *> *pendingLogs;
 @property(nonatomic) BOOL logFlushPending;
 @property(nonatomic) BOOL running;
 @property(nonatomic) BOOL autoStarted;
+@property(nonatomic) BOOL krwReady;
+- (void)startRunWithRoot:(BOOL)rootRequested;
+- (void)rootRunOnly;
 @end
 
 @implementation TerminusViewController
@@ -61,7 +67,22 @@ static NSString *SystemValue(const char *name)
     [self.runButton addTarget:self action:@selector(run)
              forControlEvents:UIControlEventTouchUpInside];
 
+    self.rootButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.rootButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.rootButton.backgroundColor = UIColor.whiteColor;
+    self.rootButton.tintColor = UIColor.blackColor;
+    self.rootButton.titleLabel.font = [UIFont monospacedSystemFontOfSize:14
+                                                                weight:UIFontWeightSemibold];
+    NSString *rootTitle = KRWIPad145ProfileMatches() ? @"ROOT (iPad14,5)" : @"ROOT (unsupported build)";
+    [self.rootButton setTitle:rootTitle forState:UIControlStateNormal];
+    [self.rootButton addTarget:self action:@selector(runRoot)
+              forControlEvents:UIControlEventTouchUpInside];
+    if (!KRWIPad145ProfileMatches()) {
+        self.rootButton.enabled = NO;
+    }
+
     [self.view addSubview:self.output];
+    [self.view addSubview:self.rootButton];
     [self.view addSubview:self.runButton];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -70,7 +91,12 @@ static NSString *SystemValue(const char *name)
                                                   constant:12],
         [self.output.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor
                                                    constant:-12],
-        [self.output.bottomAnchor constraintEqualToAnchor:self.runButton.topAnchor],
+        [self.output.bottomAnchor constraintEqualToAnchor:self.rootButton.topAnchor],
+        [self.rootButton.leadingAnchor constraintEqualToAnchor:self.output.leadingAnchor],
+        [self.rootButton.trailingAnchor constraintEqualToAnchor:self.output.trailingAnchor],
+        [self.rootButton.bottomAnchor constraintEqualToAnchor:self.runButton.topAnchor
+                                                      constant:-8],
+        [self.rootButton.heightAnchor constraintEqualToConstant:44],
         [self.runButton.leadingAnchor constraintEqualToAnchor:self.output.leadingAnchor],
         [self.runButton.trailingAnchor constraintEqualToAnchor:self.output.trailingAnchor],
         [self.runButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor
@@ -82,12 +108,18 @@ static NSString *SystemValue(const char *name)
 - (void)viewDidAppear:(BOOL)animated
 {
     [super viewDidAppear:animated];
+    NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
+    BOOL wantsRoot = [arguments containsObject:@"--root"];
     if (self.autoStarted ||
-        ![NSProcessInfo.processInfo.arguments containsObject:@"--auto"]) {
+        (![arguments containsObject:@"--auto"] && !wantsRoot)) {
         return;
     }
     self.autoStarted = YES;
-    [self run];
+    if (wantsRoot) {
+        [self runRoot];
+    } else {
+        [self run];
+    }
 }
 
 - (void)appendNow:(NSString *)line
@@ -143,17 +175,63 @@ static NSString *SystemValue(const char *name)
 {
     dispatch_async(dispatch_get_main_queue(), ^{
         self.running = NO;
+        self.krwReady = status == KRWStatusOK;
         self.runButton.enabled = status != KRWStatusOK;
         [self.runButton setTitle:status == KRWStatusOK ? @"PASS" : @"TRY AGAIN"
                          forState:UIControlStateNormal];
+        self.rootButton.enabled = status == KRWStatusOK && KRWIPad145ProfileMatches();
     });
+}
+
+- (void)rootRunOnly
+{
+    if (self.running) return;
+    self.running = YES;
+    self.rootButton.enabled = NO;
+    self.runButton.enabled = NO;
+    self.output.text = self.headerText;
+    [self appendStage:@"ROOT (iPad14,5)"];
+    [self append:@"Editing this process's credential through the live KRW session."];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        krw_log_block_t logger = ^(NSString *line) {
+            [self appendLog:line];
+        };
+        int rootStatus = KRWIPad145EscalateToRoot(logger);
+        [self appendStage:rootStatus == KRWStatusOK ? @"ROOT PASS" : @"ROOT FAIL"];
+        if (rootStatus != KRWStatusOK) {
+            [self append:[NSString stringWithFormat:@"Escalation failed (status %d).",
+                           rootStatus]];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.running = NO;
+            self.rootButton.enabled = YES;
+            [self.rootButton setTitle:rootStatus == KRWStatusOK ? @"ROOT ACTIVE" : @"ROOT (retry)"
+                              forState:UIControlStateNormal];
+        });
+    });
+}
+
+- (void)runRoot
+{
+    if (self.running) return;
+    if (self.krwReady) {
+        [self rootRunOnly];
+        return;
+    }
+    [self startRunWithRoot:YES];
 }
 
 - (void)run
 {
+    [self startRunWithRoot:NO];
+}
+
+- (void)startRunWithRoot:(BOOL)rootRequested
+{
     if (self.running) return;
     self.running = YES;
     self.runButton.enabled = NO;
+    self.rootButton.enabled = NO;
     self.output.text = self.headerText;
     [self.runButton setTitle:@"INITIALIZING" forState:UIControlStateNormal];
     [self appendStage:@"1/2  Initialize"];
@@ -240,11 +318,27 @@ static NSString *SystemValue(const char *name)
                 return;
             }
         }
+        if (rootRequested) {
+            [self appendStage:@"3/3  ROOT (iPad14,5)"];
+            int rootStatus = KRWIPad145EscalateToRoot(logger);
+            [self appendStage:rootStatus == KRWStatusOK ? @"ROOT PASS" : @"ROOT FAIL"];
+            if (rootStatus != KRWStatusOK) {
+                [self append:[NSString stringWithFormat:
+                    @"Root escalation failed (status %d); KRW tests still passed.",
+                    rootStatus]];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.rootButton setTitle:rootStatus == KRWStatusOK ? @"ROOT ACTIVE"
+                                                                   : @"ROOT (retry)"
+                                 forState:UIControlStateNormal];
+            });
+        }
         [self appendStage:@"PASS"];
         [self append:[NSString stringWithFormat:@"%@ passed.", suite]];
         [self append:[NSString stringWithFormat:
-            @"Kernel base: %#llx\nKernel slide: %#llx\nCapabilities: %#llx",
-            info.kernelBase, info.kernelSlide, info.capabilities]];
+            @"Kernel base: %#llx\nKernel slide: %#llx\nCapabilities: %#llx\nProcess uid/euid: %u/%u",
+            info.kernelBase, info.kernelSlide, info.capabilities,
+            (unsigned)getuid(), (unsigned)geteuid()]];
         [self finish:KRWStatusOK];
     });
 }
