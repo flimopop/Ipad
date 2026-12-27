@@ -284,7 +284,7 @@ static NSString *SystemValue(const char *name)
                    [build isEqualToString:@"24A94425"]) {
             suite = @"libkrw conformance";
         }
-        if (stableSocket || !proofDuringInit) {
+        if (!rootRequested && (stableSocket || !proofDuringInit)) {
             [self setRunTitle:@"TESTING"];
             [self appendStage:[NSString stringWithFormat:@"2/2  %@", suite]];
             [self append:stableSocket ?
@@ -324,17 +324,17 @@ static NSString *SystemValue(const char *name)
             [self appendStage:rootStatus == KRWStatusOK ? @"ROOT PASS" : @"ROOT FAIL"];
             if (rootStatus != KRWStatusOK) {
                 [self append:[NSString stringWithFormat:
-                    @"Root escalation failed (status %d); KRW tests still passed.",
-                    rootStatus]];
+                    @"Root escalation failed (status %d).", rootStatus]];
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self.rootButton setTitle:rootStatus == KRWStatusOK ? @"ROOT ACTIVE"
                                                                    : @"ROOT (retry)"
                                  forState:UIControlStateNormal];
             });
+        } else {
+            [self appendStage:@"PASS"];
+            [self append:[NSString stringWithFormat:@"%@ passed.", suite]];
         }
-        [self appendStage:@"PASS"];
-        [self append:[NSString stringWithFormat:@"%@ passed.", suite]];
         [self append:[NSString stringWithFormat:
             @"Kernel base: %#llx\nKernel slide: %#llx\nCapabilities: %#llx\nProcess uid/euid: %u/%u",
             info.kernelBase, info.kernelSlide, info.capabilities,
