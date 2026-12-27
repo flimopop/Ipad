@@ -384,26 +384,42 @@ static uint64_t TCSKernelRoot(TCKernel *kernel, uint64_t slide,
     return 0;
 }
 
-/* Walk the 16 KiB 3-level page tables (47-bit VA) from the kernel root. */
+/* Walk the 16 KiB 3-level page tables from the kernel root.
+ * This build uses the 42-bit wide VA layout: the kernel root L1 index is
+ * bits 36..41 (6 bits). Try that first, then the classic 47-bit 11-bit
+ * index (bits 36..46) if the entry is not a valid block/table descriptor. */
 static BOOL TCSVAToPA(TCKernel *kernel, uint64_t rootVA, uint64_t va,
                       uint64_t *paOut, NSString **detail) {
-    uint64_t l1 = (va >> 36) & 0x7ffULL;
     uint64_t l2 = (va >> 25) & 0x7ffULL;
     uint64_t l3 = (va >> 14) & 0x7ffULL;
     uint64_t e1 = 0, e2 = 0, e3 = 0;
-    if (!TCSRead64(kernel, rootVA + l1 * 8, &e1, @"pte l1")) {
-        if (detail) *detail = @"l1 read failed";
+    uint64_t idx6 = (va >> 36) & 0x3fULL;
+    uint64_t idx11 = (va >> 36) & 0x7ffULL;
+    uint64_t candidates[2] = { idx6, idx11 };
+    uint64_t e1First = 0, idxFirst = 0;
+    BOOL haveL1 = NO;
+    for (int i = 0; i < 2; ++i) {
+        if (i == 1 && candidates[1] == candidates[0]) break;
+        uint64_t entry = 0;
+        if (!TCSRead64(kernel, rootVA + candidates[i] * 8, &entry,
+                       @"pte l1")) continue;
+        if (i == 0) { e1First = entry; idxFirst = candidates[i]; }
+        if ((entry & 3) == 1 || (entry & 3) == 3) {
+            e1 = entry;
+            haveL1 = YES;
+            break;
+        }
+    }
+    if (!haveL1) {
+        if (detail) *detail = [NSString stringWithFormat:
+            @"l1 invalid e1=0x%llx root=0x%llx idx6=0x%llx idx11=0x%llx",
+            (unsigned long long)e1First, (unsigned long long)rootVA,
+            (unsigned long long)idx6, (unsigned long long)idx11];
         return NO;
     }
     if ((e1 & 3) == 1) { /* L1 block */
         *paOut = (e1 & 0x0000fff000000000ULL) | (va & ((1ULL << 36) - 1));
         return YES;
-    }
-    if ((e1 & 3) != 3) {
-        if (detail) *detail = [NSString stringWithFormat:
-            @"l1 invalid e1=0x%llx root=0x%llx l1=0x%llx",
-            (unsigned long long)e1, (unsigned long long)rootVA, (unsigned long long)l1];
-        return NO;
     }
     uint64_t t2 = TCSPtovLookup(e1 & 0x0000fffffffff000ULL);
     if (!t2 || !TCSRead64(kernel, t2 + l2 * 8, &e2, @"pte l2")) {
@@ -433,7 +449,7 @@ static BOOL TCSVAToPA(TCKernel *kernel, uint64_t rootVA, uint64_t va,
             @"l3 invalid e3=0x%llx", (unsigned long long)e3];
         return NO;
     }
-    *paOut = (e3 & 0x0000fffffffff000ULL) | (va & 0x3fffULL);
+    *paOut = (e3 & 0x0000ffffffffc000ULL) | (va & 0x3fffULL);
     return YES;
 }
 

@@ -3,7 +3,11 @@
 #import "TCWatcher.h"
 #import "krw.h"
 #import "offsets_24a94425.h"
+#import <stdlib.h>
+#import <string.h>
 #import <unistd.h>
+
+static pid_t gTCSpringBoardPID = 0;
 
 // Per-device offsets come from the same KRWDuoRemoteCallOffsets table that
 // drives the Duo executor (Terminus/TweakCore profile). No machine-specific
@@ -60,6 +64,26 @@ static BOOL TCProcRead(TCKernel *kernel, uint64_t address, void *buffer,
         @"TCProcess read failed addr=0x%llx size=%zu err=%@",
         address, size, krw_last_error() ?: @"unknown"]);
     return NO;
+}
+
+/* 42-bit sign-extended kernel VA (PAC/tag stripped) or verbatim 56-bit
+ * physmap VA. Process hash links live in the 0xfffffe... kernel heap. */
+static uint64_t TCProcNormalizeKernelPointer(uint64_t raw) {
+    if (!raw) return 0;
+    uint64_t masked = raw & 0x3ffffffffffULL;
+    if (masked & 0x20000000000ULL) masked |= ~0x3ffffffffffULL;
+    return masked;
+}
+
+/* Exact SMR pid hash used by proc_find on this kernel (siphash-match):
+ * pid ^= pid >> 16; * 0x7feb352d; ^= >> 15; * 0x846ca68b; ^= >> 16. */
+static uint32_t TCProcPIDHash(uint32_t pid) {
+    pid ^= pid >> 16;
+    pid *= UINT32_C(0x7feb352d);
+    pid ^= pid >> 15;
+    pid *= UINT32_C(0x846ca68b);
+    pid ^= pid >> 16;
+    return pid;
 }
 
 @implementation TCProcessInfo
@@ -158,7 +182,138 @@ static BOOL TCProcRead(TCKernel *kernel, uint64_t address, void *buffer,
     return out;
 }
 
-- (nullable TCProcessInfo *)processForPID:(pid_t)pid {
+- (TCProcessInfo *)infoForProc:(uint64_t)proc pid:(pid_t)pid {
+    const KRWDuoRemoteCallOffsets *o = [self offsets];
+    if (!proc || !o) return nil;
+    TCProcessInfo *info = [TCProcessInfo new];
+    info.pid = pid;
+    info.procAddress = proc;
+    info.taskAddress = proc + o->proc_task;
+    info.name = [self nameAtProc:proc];
+    info.uid = [self uidForPID:pid];
+    return info;
+}
+
+/* SMR hash header: bits 48..55 hold the bucket-order shift, bits 0..47 the
+ * table pointer low bits. Kernel VAs restore bits 48..63 with 0x00ff... */
+- (BOOL)pidHashHead:(uint64_t *)tableOut mask:(uint64_t *)maskOut {
+    TCKernel *kernel = TCKernel.shared;
+    const KRWDuoRemoteCallOffsets *o = [self offsets];
+    if (!kernel.ready || !o || !o->pid_hash_descriptor) return NO;
+    uint64_t desc = 0;
+    if (!TCProcRead(kernel, o->pid_hash_descriptor + kernel.kernelSlide,
+                    &desc, sizeof(desc))) return NO;
+    unsigned shift = (unsigned)((desc >> 48) & 0xff);
+    if (shift < 32 || shift > 63) return NO;
+    uint64_t mask = UINT64_MAX >> shift;
+    if (mask == 0 || mask > 0xfffffULL || (mask & (mask + 1)) != 0) return NO;
+    uint64_t table = desc | 0x00ff000000000000ULL;
+    if (table < 0xfffff00000000000ULL || table == ~0ULL || (table & 7))
+        return NO;
+    if (tableOut) *tableOut = table;
+    if (maskOut) *maskOut = mask;
+    return YES;
+}
+
+- (nullable TCProcessInfo *)hashProcessForPID:(pid_t)pid {
+    TCKernel *kernel = TCKernel.shared;
+    const KRWDuoRemoteCallOffsets *o = [self offsets];
+    uint64_t table = 0, mask = 0;
+    if (!o || o->proc_pid_hash_link <= o->proc_pid) return nil;
+    if (![self pidHashHead:&table mask:&mask]) return nil;
+    uint64_t index = TCProcPIDHash((uint32_t)pid) & mask;
+    uint64_t rawLink = 0;
+    if (!TCProcRead(kernel, table + index * 8, &rawLink, sizeof(rawLink)))
+        return nil;
+    uint64_t linkOffset = o->proc_pid_hash_link;
+    uint64_t pidDelta = linkOffset - o->proc_pid;
+    for (unsigned depth = 0; depth < 16 && rawLink; ++depth) {
+        uint64_t link = TCProcNormalizeKernelPointer(rawLink);
+        if ((link & 7) || link < linkOffset ||
+            link < 0xfffff00000000000ULL || link == ~0ULL) break;
+        uint32_t pidWord = 0;
+        if (!TCProcRead(kernel, link - pidDelta, &pidWord, sizeof(pidWord)))
+            break;
+        if ((pid_t)pidWord == pid) {
+            return [self infoForProc:link - linkOffset pid:pid];
+        }
+        uint64_t next = 0;
+        if (!TCProcRead(kernel, link, &next, sizeof(next))) break;
+        rawLink = next;
+    }
+    return nil;
+}
+
+/* Level-sorted fallback: the bucket array is read contiguously, then each
+ * level is sorted and read in ascending address order so the bulk-read
+ * pointer only moves upward (monotonic write64_max, no zero-redirect). */
+- (nullable TCProcessInfo *)hashScanForName:(NSString *)name {
+    TCKernel *kernel = TCKernel.shared;
+    const KRWDuoRemoteCallOffsets *o = [self offsets];
+    uint64_t table = 0, mask = 0;
+    if (!o || o->proc_pid_hash_link <= o->proc_pid) return nil;
+    if (![self pidHashHead:&table mask:&mask]) return nil;
+    uint64_t bucketCount = mask + 1;
+    if (bucketCount == 0 || bucketCount > 8192) return nil;
+    size_t tableBytes = (size_t)bucketCount * sizeof(uint64_t);
+    NSMutableData *bucketData = [NSMutableData dataWithLength:tableBytes];
+    if (!bucketData) return nil;
+    if (!TCProcRead(kernel, table, bucketData.mutableBytes, tableBytes))
+        return nil;
+    NSMutableArray<NSNumber *> *frontier = [NSMutableArray array];
+    const uint64_t *buckets = bucketData.bytes;
+    for (uint64_t i = 0; i < bucketCount; ++i) {
+        if (buckets[i]) [frontier addObject:@(buckets[i])];
+    }
+    uint64_t linkOffset = o->proc_pid_hash_link;
+    NSUInteger seen = 0;
+    const char *wanted = name.UTF8String;
+    for (unsigned depth = 0; depth < 4 && frontier.count; ++depth) {
+        NSMutableArray<NSNumber *> *links =
+            [NSMutableArray arrayWithCapacity:frontier.count];
+        for (NSNumber *number in frontier) {
+            uint64_t link = TCProcNormalizeKernelPointer(
+                number.unsignedLongLongValue);
+            if ((link & 7) || link < linkOffset ||
+                link < 0xfffff00000000000ULL || link == ~0ULL) continue;
+            [links addObject:@(link)];
+        }
+        [links sortUsingSelector:@selector(compare:)];
+        for (NSNumber *number in links) {
+            uint64_t proc = number.unsignedLongLongValue - linkOffset;
+            char procName[17] = {0};
+            if (!TCProcRead(kernel, proc + o->proc_name, procName,
+                            sizeof(procName) - 1)) continue;
+            seen++;
+            if (strcmp(procName, wanted) != 0) continue;
+            uint32_t pidWord = 0;
+            if (!TCProcRead(kernel, proc + o->proc_pid, &pidWord,
+                            sizeof(pidWord))) continue;
+            TCProcessInfo *info = [self infoForProc:proc
+                                               pid:(pid_t)pidWord];
+            if (!info || ![self isAllowedTarget:info]) continue;
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCProcess hash scan name=%@ pid=%u proc=0x%llx seen=%lu depth=%u",
+                name, info.pid, (unsigned long long)proc,
+                (unsigned long)seen, depth]);
+            return info;
+        }
+        NSMutableArray<NSNumber *> *nextFrontier = [NSMutableArray array];
+        for (NSNumber *number in links) {
+            uint64_t next = 0;
+            if (TCProcRead(kernel, number.unsignedLongLongValue, &next,
+                           sizeof(next)) && next)
+                [nextFrontier addObject:@(next)];
+        }
+        frontier = nextFrontier;
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCProcess hash scan name=%@ not found seen=%lu buckets=%llu",
+        name, (unsigned long)seen, bucketCount]);
+    return nil;
+}
+
+- (nullable TCProcessInfo *)walkProcessForPID:(pid_t)pid {
     TCKernel *kernel = TCKernel.shared;
     const KRWDuoRemoteCallOffsets *o = [self offsets];
     uint64_t head = self.allprocAddress;
@@ -169,13 +324,7 @@ static BOOL TCProcRead(TCKernel *kernel, uint64_t address, void *buffer,
         uint32_t found = 0;
         if (TCProcRead(kernel, proc + o->proc_pid, &found, sizeof(found)) &&
             (pid_t)found == pid) {
-            TCProcessInfo *info = [TCProcessInfo new];
-            info.pid = pid;
-            info.procAddress = proc;
-            info.taskAddress = proc + o->proc_task;
-            info.name = [self nameAtProc:proc];
-            info.uid = [self uidForPID:pid];
-            return info;
+            return [self infoForProc:proc pid:pid];
         }
         uint64_t next = 0;
         if (!TCProcRead(kernel, proc + o->proc_list_next,
@@ -187,7 +336,42 @@ static BOOL TCProcRead(TCKernel *kernel, uint64_t address, void *buffer,
     return nil;
 }
 
+- (nullable TCProcessInfo *)processForPID:(pid_t)pid {
+    TCKernel *kernel = TCKernel.shared;
+    const KRWDuoRemoteCallOffsets *o = [self offsets];
+    if (!kernel.ready || !o || pid <= 1) return nil;
+    if (o->pid_hash_descriptor) {
+        TCProcessInfo *info = [self hashProcessForPID:pid];
+        if (info) return info;
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCProcess hash lookup missed pid=%d; falling back to allproc",
+            pid]);
+    }
+    return [self walkProcessForPID:pid];
+}
+
 - (nullable TCProcessInfo *)processNamed:(NSString *)name {
+    if ([name isEqualToString:@"SpringBoard"]) {
+        pid_t candidates[2] = {gTCSpringBoardPID, 37};
+        for (int i = 0; i < 2; ++i) {
+            if (i == 1 && candidates[1] == candidates[0]) continue;
+            if (candidates[i] <= 1) continue;
+            TCProcessInfo *info = [self processForPID:candidates[i]];
+            if ([info.name isEqualToString:name]) {
+                gTCSpringBoardPID = info.pid;
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"TCProcess SpringBoard pid=%u proc=0x%llx uid=%u allowed=%d",
+                    info.pid, (unsigned long long)info.procAddress,
+                    (unsigned)info.uid, [self isAllowedTarget:info]]);
+                return info;
+            }
+        }
+        TCProcessInfo *scanned = [self hashScanForName:name];
+        if (scanned) {
+            gTCSpringBoardPID = scanned.pid;
+            return scanned;
+        }
+    }
     NSArray<TCProcessInfo *> *all = [self mobileProcesses];
     for (TCProcessInfo *info in all) {
         if ([info.name isEqualToString:name]) return info;
