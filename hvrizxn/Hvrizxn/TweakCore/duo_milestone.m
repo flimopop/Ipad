@@ -8788,9 +8788,13 @@ static void *RCDuoCooperativePACThread(void *rawContext) {
                           memory_order_relaxed);
     atomic_store_explicit(&context->phase, 1, memory_order_release);
     for (;;) {
+        // This thread's JOP/ROP keys are swapped to the target's while it is
+        // alive, so it must never call into libsystem here: even usleep()
+        // returns through a PAC-authenticated pointer and traps. Inline
+        // hints only.
         while (atomic_load_explicit(&context->phase,
                                     memory_order_acquire) != 2)
-            usleep(1000);
+            __asm__ volatile("yield");
         uint64_t first = atomic_load_explicit(&context->first,
                                                memory_order_relaxed);
         uint64_t firstModifier = atomic_load_explicit(
@@ -8825,7 +8829,7 @@ static void *RCDuoCooperativePACThread(void *rawContext) {
         atomic_store_explicit(&context->phase, 3, memory_order_release);
         while (atomic_load_explicit(&context->phase,
                                     memory_order_acquire) == 3)
-            usleep(1000);
+            __asm__ volatile("yield");
     }
 }
 
