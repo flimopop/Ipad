@@ -1,0 +1,32 @@
+name: build-unsigned
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  ipa:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Static audit (profile + templates)
+        run: |
+          python3 tests/audit_static.py
+
+      - name: Fetch exact kernelcache (best effort)
+        continue-on-error: true
+        run: |
+          python3 scripts/fetch-kernelcache.py
+
+      - name: Build unsigned arm64e IPA
+        run: |
+          chmod +x scripts/build-unsigned.sh
+          ./scripts/build-unsigned.sh
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Terminus-unsigned-ipa
+          path: build/Terminus-unsigned.ipa
+          if-no-files-found: error

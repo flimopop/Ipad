@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "status": "runtime-validated",
+  "machine": "iPad14,5",
+  "build": "24A446",
+  "kernel_sha256": "9bb7bb122e30182d6339e1078d0ebe5a98ac9d1b755e93e8704e868c0d449e5a",
+  "kernel_size": 76759040,
+  "ipsw_url": "https://updates.cdn-apple.com/2026FallFCS/d7131bd9-b044-460c-aefc-945aaf9f7c37/iPad14,3,iPad14,4,iPad14,5,iPad14,6_27.0.1_24A446_Restore.ipsw",
+  "kernelcache_member": "kernelcache.release.ipad14",
+  "shared_with": [
+    "iPad14,3",
+    "iPad14,4",
+    "iPad14,6"
+  ],
+  "addresses": {
+    "static_kernel_base": "0xfffffe000700c000",
+    "image_size": "0x4868000",
+    "trace_ring_base": "0xfffffe000b82ef48",
+    "trace_ring_counter": "0xfffffe000b846f48",
+    "scratch_base": "0xfffffe000b843f48",
+    "scratch_size": "0x3000",
+    "text_exec_base": "0xfffffe000aab0000",
+    "text_exec_probe_size": "0x100000",
+    "host_vm_info64_control_base": "0xfffffe000b6340f0",
+    "host_vm_info64_data_base": "0xfffffe000b6c1650",
+    "host_vm_info64_size": "0x1a0",
+    "bulk_read_control_base": "0xfffffe000b6341e0",
+    "bulk_read_data_base": "0xfffffe000b6c18ec",
+    "bulk_read_ack_control_base": "0xfffffe000b634118",
+    "bulk_read_ack_data_base": "0xfffffe000b6c17f0"
+  },
+  "evidence": {
+    "ane_interface": "com.apple.driver.AppleH11ANEInterface",
+    "host_stats_variant": "umull",
+    "hwx_cpu_subtype": 5,
+    "read_sink_planes": [
+      237,
+      238
+    ],
+    "write_sink_planes": [
+      93,
+      94
+    ],
+    "read_post_object_link_offset": "0x2710",
+    "zero_map_count": 2,
+    "carrier_plan": "H18 carrier geometry, same as runtime-validated iPhone14,3 / 24A446 H14 profile"
+  },
+  "runtime_validated": true,
+  "runtime_validation": {
+    "date": "2026-12-27",
+    "device": "iPad14,5 / 24A446",
+    "proof": "KRW_API PROBE PASS",
+    "proof_total_ms": 95093,
+    "proof_output": "KRW PROOF PASS",
+    "capabilities": "0xbff",
+    "kaslr": {
+      "slide": "0x45268000",
+      "base": "0xfffffe004c274000"
+    },
+    "hwx_subtype": 5,
+    "hwx_layout": "generic read planes=237/238/251/252, post_link=0x2710; zero_h18 maps=2",
+    "kread_result": {
+      "target": "0xfffffe004fd18400",
+      "value": "0xd503201f14000a49",
+      "matches_offline_kernelcache_at": "0xfffffe000aab0400"
+    },
+    "write_proof": {
+      "result": "KWRITE PASS",
+      "target": "0xfffffe0050aae75b",
+      "size": "0xd",
+      "unaligned": 1,
+      "cross_qword": 1,
+      "neighbors": "preserved",
+      "restore": "exact",
+      "elapsed_ms": 95092
+    },
+    "templates_validated": true
+  }
+}
