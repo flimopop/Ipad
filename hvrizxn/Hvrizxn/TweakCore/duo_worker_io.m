@@ -1181,6 +1181,7 @@ void RCDuoWorkerIOServer(void) {
     if (workerLog) {
         dup2(fileno(workerLog), STDERR_FILENO);
         fclose(workerLog);
+        setvbuf(stderr, NULL, _IONBF, 0);
     }
     uint8_t token[16] = {0};
     if (!RCIOParseToken(token) ||

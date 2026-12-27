@@ -76,23 +76,20 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
 }
 
 - (NSString *)shimPathNamed:(NSString *)name {
+    // Use the signed copy inside Hvrizxn.app directly. SpringBoard can read
+    // app bundles, while another app's Documents container is typically
+    // blocked by the sandbox.
     NSString *inBundle = [NSBundle.mainBundle.resourcePath
         stringByAppendingPathComponent:
             [NSString stringWithFormat:@"TweakCoreShims/%@", name]];
-    if ([NSFileManager.defaultManager fileExistsAtPath:inBundle]) {
-        NSString *rootShims = [TCVirtualFS.shared.rootPath
-            stringByAppendingPathComponent:@"Shims"];
-        [NSFileManager.defaultManager createDirectoryAtPath:rootShims
-                                    withIntermediateDirectories:YES
-                                                     attributes:nil error:nil];
-        NSString *dest = [rootShims stringByAppendingPathComponent:name];
-        if (![NSFileManager.defaultManager fileExistsAtPath:dest])
-            [NSFileManager.defaultManager copyItemAtPath:inBundle toPath:dest error:nil];
-        return dest;
-    }
-    NSString *dest = [[TCVirtualFS.shared.rootPath
-        stringByAppendingPathComponent:@"Shims"] stringByAppendingPathComponent:name];
-    return dest;
+    if ([NSFileManager.defaultManager fileExistsAtPath:inBundle])
+        return inBundle;
+    NSString *rootShims = [TCVirtualFS.shared.rootPath
+        stringByAppendingPathComponent:@"Shims"];
+    [NSFileManager.defaultManager createDirectoryAtPath:rootShims
+                                withIntermediateDirectories:YES
+                                                 attributes:nil error:nil];
+    return [rootShims stringByAppendingPathComponent:name];
 }
 
 - (BOOL)injectDylibAtPath:(NSString *)path
@@ -219,11 +216,20 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
                 NSError *dlerrorFailure = nil;
                 if (krw_duo_general_call_name("dlerror", zeroArgs, &errString,
                                               &dlerrorFailure) && errString) {
-                    char msg[128] = {0};
-                    if (krw_duo_general_read(errString, msg, sizeof(msg) - 1,
-                                             &dlerrorFailure) && msg[0]) {
-                        detail = [NSString stringWithUTF8String:msg] ?:
-                                 @"dlopen returned NULL";
+                    // dlerror starts with the long dylib path; read only the
+                    // tail where the actual reason sits (fewer remote calls
+                    // while the target thread is parked).
+                    uint64_t strLen = 0;
+                    uint64_t strlenArgs[8] = {errString, 0, 0, 0, 0, 0, 0, 0};
+                    if (krw_duo_general_call_name("strlen", strlenArgs, &strLen,
+                                                  &dlerrorFailure) && strLen > 0) {
+                        size_t want = strLen > 72 ? 72 : (size_t)strLen;
+                        uint64_t start = strLen - want;
+                        char msg[73] = {0};
+                        if (krw_duo_general_read(errString + start, msg, want,
+                                                 &dlerrorFailure) && msg[0]) {
+                            detail = [NSString stringWithFormat:@"…%s", msg];
+                        }
                     }
                 }
                 TCTweakCoreWatcherLog([NSString stringWithFormat:

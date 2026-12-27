@@ -427,7 +427,10 @@ static void *RCDuoMutexWakeThread(void *rawContext) {
     }
     int phase = RCDuoMutexWakeReady;
     while (phase == RCDuoMutexWakeReady) {
-        __asm__ volatile("yield");
+        // Never busy-spin at elevated priority: during a slow/blocked
+        // transport step this helper kept a core pegged and contributed to
+        // watchdogd starvation (watchdog timeout panic).
+        usleep(1000);
         phase = atomic_load_explicit(&context->phase, memory_order_acquire);
     }
     if (phase == RCDuoMutexWakeRun) {
@@ -8787,7 +8790,7 @@ static void *RCDuoCooperativePACThread(void *rawContext) {
     for (;;) {
         while (atomic_load_explicit(&context->phase,
                                     memory_order_acquire) != 2)
-            __asm__ volatile("yield");
+            usleep(1000);
         uint64_t first = atomic_load_explicit(&context->first,
                                                memory_order_relaxed);
         uint64_t firstModifier = atomic_load_explicit(
@@ -8822,7 +8825,7 @@ static void *RCDuoCooperativePACThread(void *rawContext) {
         atomic_store_explicit(&context->phase, 3, memory_order_release);
         while (atomic_load_explicit(&context->phase,
                                     memory_order_acquire) == 3)
-            __asm__ volatile("yield");
+            usleep(1000);
     }
 }
 
