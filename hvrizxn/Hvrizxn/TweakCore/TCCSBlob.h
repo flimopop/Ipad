@@ -2,11 +2,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Installs a writable, forged "platform binary" cs_blob on the dylib's vnode
-/// (through the writable ubc_info.cs_blobs field) so AMFI's library-validation
-/// check allows a dev-signed dylib to be loaded into a platform process.
-/// The real cs_blob is copied and only the platform/validation bits are
-/// changed; the original signed pointer is restored by TCCSBlobRestore().
+/// Makes the dylib's real read-only cs_blob report itself as a platform
+/// binary by writing its platform flag through the writable physical-aperture
+/// alias of the RO-zone page (the same page zalloc_ro_mut writes via
+/// phystokv). AMFI's library-validation check then accepts the dev-signed
+/// dylib inside a platform process. The original byte is restored by
+/// TCCSBlobRestore() after the remote dlopen attempt.
 FOUNDATION_EXPORT BOOL TCCSBlobPrepareFakePlatformForDylib(
     NSString *path, NSString * _Nullable * _Nullable summary, NSError **error);
 FOUNDATION_EXPORT void TCCSBlobRestore(void);

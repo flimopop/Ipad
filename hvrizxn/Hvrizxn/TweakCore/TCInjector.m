@@ -123,9 +123,9 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
         return NO;
     }
 
-    // Give the dylib a forged, writable "platform binary" cs_blob so AMFI's
-    // library-validation check accepts it inside a platform target. Restored
-    // after the remote dlopen attempt.
+    // Flip the real cs_blob's platform flag through its writable physmap
+    // alias so AMFI's library-validation check accepts the dylib inside a
+    // platform target. Restored after the remote dlopen attempt.
     NSString *csSummary = nil;
     NSError *csError = nil;
     BOOL csPrepared = TCCSBlobPrepareFakePlatformForDylib(path, &csSummary, &csError);
