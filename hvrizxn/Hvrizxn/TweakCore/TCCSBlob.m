@@ -345,52 +345,48 @@ static uint64_t TCSPtovLookup(uint64_t pa) {
     return 0;
 }
 
-static uint64_t TCSKernelPmap(TCKernel *kernel, NSString **detail) {
-    TCProcessInfo *selfInfo = [TCProcess.shared processForPID:getpid()];
-    if (!selfInfo || !selfInfo.procAddress) {
-        if (detail) *detail = @"own proc unavailable";
-        return 0;
+/*
+ * Kernel TTBR1 root. Per-task pmaps only own the user (TTBR0) root; the
+ * kernel half lives in kernel_pmap whose tte/ttep are cpu_tte/cpu_ttep.
+ *   kernel_pmap           = 0xfffffe000b694b90 (pmap_bootstrap writes .tte)
+ *   cpu_tte  global      = 0xfffffe0007d95a20 (phystokv(cpu_ttep))
+ *   cpu_ttep global      = 0xfffffe0007d95a18
+ */
+static const uint64_t kTCSKernelPmapVA = 0xfffffe000b694b90ULL;
+static const uint64_t kTCSCpuTteGlobalVA = 0xfffffe0007d95a20ULL;
+static const uint64_t kTCSCpuTtepGlobalVA = 0xfffffe0007d95a18ULL;
+
+static uint64_t TCSKernelRoot(TCKernel *kernel, uint64_t slide,
+                              NSString **detail) {
+    uint64_t rootRaw = 0, rootPA = 0;
+    if (TCSRead64(kernel, kTCSCpuTteGlobalVA + slide, &rootRaw,
+                  @"cpu_tte") &&
+        TCSRead64(kernel, kTCSCpuTtepGlobalVA + slide, &rootPA,
+                  @"cpu_ttep")) {
+        uint64_t rootVA = TCSNormalizePointer(rootRaw);
+        if (TCSKernelPointer(rootVA)) return rootVA;
+        uint64_t viaPtov = TCSPtovLookup(rootPA & 0x0000fffffffff000ULL);
+        if (viaPtov) return viaPtov;
     }
-    uint64_t proc = TCSNormalizePointer(selfInfo.procAddress);
-    uint64_t procRo = 0, task = 0, map = 0, pmap = 0;
-    if (!TCSReadPtr(kernel, proc + TCSProcRoOffset, &procRo, @"proc.p_proc_ro")) {
-        if (detail) *detail = @"proc_ro unavailable";
-        return 0;
+    uint64_t pmapRootRaw = 0, pmapRootPA = 0;
+    if (TCSRead64(kernel, kTCSKernelPmapVA + slide + TCSPmapTteOffset,
+                  &pmapRootRaw, @"kernel_pmap.tte") &&
+        TCSRead64(kernel, kTCSKernelPmapVA + slide + TCSPmapTtepOffset,
+                  &pmapRootPA, @"kernel_pmap.ttep")) {
+        uint64_t rootVA = TCSNormalizePointer(pmapRootRaw);
+        if (TCSKernelPointer(rootVA)) return rootVA;
+        uint64_t viaPtov = TCSPtovLookup(pmapRootPA & 0x0000fffffffff000ULL);
+        if (viaPtov) return viaPtov;
     }
-    if (!TCSReadPtr(kernel, procRo + TCSProcRoTaskOffset, &task, @"proc_ro.pr_task")) {
-        if (detail) *detail = @"pr_task unavailable";
-        return 0;
-    }
-    if (!TCSReadPtr(kernel, task + TCSTaskMapOffset, &map, @"task.map")) {
-        if (detail) *detail = @"task map unavailable";
-        return 0;
-    }
-    if (!TCSReadPtr(kernel, map + TCSVmMapPmapOffset, &pmap, @"vm_map.pmap")) {
-        if (detail) *detail = @"vm_map pmap unavailable";
-        return 0;
-    }
-    return pmap;
+    if (detail) *detail = [NSString stringWithFormat:
+        @"kernel root unavailable cpu_tte=0x%llx cpu_ttep=0x%llx",
+        (unsigned long long)rootRaw, (unsigned long long)rootPA];
+    return 0;
 }
 
-/* Walk the 16 KiB 3-level page tables (47-bit VA) from the pmap root. */
-static BOOL TCSVAToPA(TCKernel *kernel, uint64_t pmap, uint64_t va,
+/* Walk the 16 KiB 3-level page tables (47-bit VA) from the kernel root. */
+static BOOL TCSVAToPA(TCKernel *kernel, uint64_t rootVA, uint64_t va,
                       uint64_t *paOut, NSString **detail) {
-    uint64_t rootVA = 0, rootRaw = 0, rootPA = 0;
-    if (!TCSRead64(kernel, pmap + TCSPmapTteOffset, &rootRaw, @"pmap.tte") ||
-        !TCSRead64(kernel, pmap + TCSPmapTtepOffset, &rootPA, @"pmap.ttep")) {
-        if (detail) *detail = @"pmap root fields unreadable";
-        return NO;
-    }
-    rootVA = TCSNormalizePointer(rootRaw);
-    if (!TCSKernelPointer(rootVA)) {
-        rootVA = TCSPtovLookup(rootPA & 0x0000fffffffff000ULL);
-        if (!rootVA) {
-            if (detail) *detail = [NSString stringWithFormat:
-                @"pmap root unusable tte=0x%llx ttep=0x%llx",
-                (unsigned long long)rootRaw, (unsigned long long)rootPA];
-            return NO;
-        }
-    }
     uint64_t l1 = (va >> 36) & 0x7ffULL;
     uint64_t l2 = (va >> 25) & 0x7ffULL;
     uint64_t l3 = (va >> 14) & 0x7ffULL;
@@ -661,19 +657,19 @@ BOOL TCCSBlobPrepareFakePlatformForDylib(NSString *path,
     TCSLog(@"CSBLOB ptov count=%d entries:%@", gTCSPtov.count,
            ptovDetail ?: @"");
 
-    uint64_t pmap = TCSKernelPmap(kernel, &ptovDetail);
-    if (!pmap) {
+    uint64_t kernelRoot = TCSKernelRoot(kernel, kernel.kernelSlide, &ptovDetail);
+    if (!kernelRoot) {
         return TCSFail(error, 16, [NSString stringWithFormat:
-            @"could not resolve pmap: %@", ptovDetail ?: @"unknown"]);
+            @"could not resolve kernel root: %@", ptovDetail ?: @"unknown"]);
     }
     uint64_t blobPa = 0;
-    if (!TCSVAToPA(kernel, pmap, realBlob, &blobPa, &ptovDetail)) {
+    if (!TCSVAToPA(kernel, kernelRoot, realBlob, &blobPa, &ptovDetail)) {
         return TCSFail(error, 17, [NSString stringWithFormat:
             @"page table walk failed for cs_blob: %@", ptovDetail ?: @"unknown"]);
     }
     uint64_t aperture = TCSPtovLookup(blobPa);
-    TCSLog(@"CSBLOB pmap=0x%llx blobPa=0x%llx aperture=0x%llx",
-           (unsigned long long)pmap, (unsigned long long)blobPa,
+    TCSLog(@"CSBLOB root=0x%llx blobPa=0x%llx aperture=0x%llx",
+           (unsigned long long)kernelRoot, (unsigned long long)blobPa,
            (unsigned long long)aperture);
     if (!aperture || !TCSKernelPointer(aperture)) {
         return TCSFail(error, 18, [NSString stringWithFormat:
