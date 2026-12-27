@@ -189,17 +189,48 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
     size_t length = strlen(path.UTF8String) + 1;
     uint64_t mallocArgs[8] = {length, 0, 0, 0, 0, 0, 0, 0};
     uint64_t remoteString = 0;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:@"Injection path: %@", path]);
     if (krw_duo_general_call_name("malloc", mallocArgs, &remoteString,
                                   &operationError) && remoteString) {
         if (krw_duo_general_write(remoteString, path.UTF8String, length,
                                   &operationError)) {
+            // Probe the target's view of the path (sandbox read check).
+            uint64_t accessArgs[8] = {remoteString, 0 /* F_OK */, 0, 0, 0, 0, 0, 0};
+            uint64_t accessRet = 0;
+            NSError *probeError = nil;
+            if (krw_duo_general_call_name("access", accessArgs, &accessRet,
+                                          &probeError)) {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"Target access(path, F_OK) returned %lld",
+                    (long long)accessRet]);
+            } else {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"Target access probe failed: %@",
+                    probeError.localizedDescription ?: @"unknown"]);
+            }
             uint64_t dlArgs[8] = {remoteString, 2 /* RTLD_NOW */, 0, 0, 0, 0, 0, 0};
             uint64_t handle = 0;
             ok = krw_duo_general_call_name("dlopen", dlArgs, &handle,
                                            &operationError) && handle != 0;
-            if (!ok && !operationError)
-                operationError = TCInjectError(6,
-                    @"target dlopen returned NULL (missing/invalid dylib)");
+            if (!ok) {
+                NSString *detail = @"dlopen returned NULL";
+                uint64_t zeroArgs[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                uint64_t errString = 0;
+                NSError *dlerrorFailure = nil;
+                if (krw_duo_general_call_name("dlerror", zeroArgs, &errString,
+                                              &dlerrorFailure) && errString) {
+                    char msg[128] = {0};
+                    if (krw_duo_general_read(errString, msg, sizeof(msg) - 1,
+                                             &dlerrorFailure) && msg[0]) {
+                        detail = [NSString stringWithUTF8String:msg] ?:
+                                 @"dlopen returned NULL";
+                    }
+                }
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"Target dlopen NULL: %@", detail]);
+                if (!operationError)
+                    operationError = TCInjectError(6, detail);
+            }
         }
     }
 
