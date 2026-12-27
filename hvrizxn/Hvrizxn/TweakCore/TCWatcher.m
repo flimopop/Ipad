@@ -4,6 +4,7 @@
 #import "TCVirtualFS.h"
 #import "TCInjector.h"
 #import "TCDeb.h"
+#import "TCExecProbe.h"
 #import <arpa/inet.h>
 #import <netinet/in.h>
 #import <sys/socket.h>
@@ -50,6 +51,7 @@ void TCTweakCoreWatcherLog(NSString *line) {
     if (fd >= 0) {
         NSData *data = [entry dataUsingEncoding:NSUTF8StringEncoding];
         (void)write(fd, data.bytes, data.length);
+        (void)fsync(fd);
         close(fd);
     }
     pthread_mutex_unlock(&gTCWatcherLogLock);
@@ -166,6 +168,16 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         NSError *error = nil;
         if (![k start:&error]) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"exploit failed"];
+        {
+            NSString *selfProbeSummary = nil;
+            NSError *selfProbeError = nil;
+            BOOL selfProbeOK = TCExecProbeSelfTest(&selfProbeSummary,
+                                                   &selfProbeError);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE SELF %@: %@", selfProbeOK ? @"PASS" : @"FAIL",
+                selfProbeOK ? (selfProbeSummary ?: @"") :
+                    (selfProbeError.localizedDescription ?: @"unknown")]);
+        }
         NSError *hookError = nil;
         BOOL hooked = NO;
         for (int attempt = 1; attempt <= 4; ++attempt) {

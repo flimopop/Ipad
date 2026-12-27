@@ -1,0 +1,18 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/* Flip the current process's fresh anonymous mapping to an executable
+ * XNU_USER_DEBUG mapping through its writable vm_map_entry flags, then call
+ * a tiny payload as a proof of in-process code execution. */
+FOUNDATION_EXPORT BOOL TCExecProbeSelfTest(NSString * _Nullable * _Nullable summary,
+                                            NSError * _Nullable * _Nullable error);
+
+/* Same probe against a remote task (SpringBoard) using the active Duo
+ * general session. The mapping, payload write, protection change and call
+ * all happen inside the target process via RemoteCall. */
+FOUNDATION_EXPORT BOOL TCExecProbeRemote(uint64_t targetProcAddress,
+                                         NSString * _Nullable * _Nullable summary,
+                                         NSError * _Nullable * _Nullable error);
+
+NS_ASSUME_NONNULL_END

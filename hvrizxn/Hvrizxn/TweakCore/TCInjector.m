@@ -7,6 +7,7 @@
 #import "duo_milestone.h"
 #import "duo_worker_io.h"
 #import "TCCSBlob.h"
+#import "TCExecProbe.h"
 #import "krw.h"
 #import <signal.h>
 #import <dispatch/dispatch.h>
@@ -123,16 +124,8 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
         return NO;
     }
 
-    // Flip the real cs_blob's platform flag through its writable physmap
-    // alias so AMFI's library-validation check accepts the dylib inside a
-    // platform target. Restored after the remote dlopen attempt.
-    NSString *csSummary = nil;
-    NSError *csError = nil;
-    BOOL csPrepared = TCCSBlobPrepareFakePlatformForDylib(path, &csSummary, &csError);
-    TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"CSBLOB prepare %@: %@", csPrepared ? @"OK" : @"FAILED",
-        csPrepared ? (csSummary ?: @"") :
-            (csError.localizedDescription ?: @"unknown")]);
+    // The cs_blob RO page's physmap alias is read-only on this build, so the
+    // AMFI LV bypass is being rebuilt around in-process execution instead.
 
     // The worker server is one-shot by design; give each injection its own
     // authenticated foreground worker thread.
@@ -145,13 +138,11 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
     RCDuoWorkerIO io = {.fd = -1};
     NSError *operationError = nil;
     if (!RCDuoWorkerIOConnect(&io, NULL, &operationError)) {
-        if (csPrepared) TCCSBlobRestore();
         if (error) *error = operationError;
         return NO;
     }
     if (!krw_duo_attach_worker_io(&io, &operationError)) {
         RCDuoWorkerIOClose(&io);
-        if (csPrepared) TCCSBlobRestore();
         if (error) *error = operationError;
         return NO;
     }
@@ -166,8 +157,7 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
             NSString *handoffError = krw_last_error() ?: @"unknown";
             krw_duo_detach_worker_io();
             RCDuoWorkerIOClose(&io);
-            if (csPrepared) TCCSBlobRestore();
-            if (error) *error = TCInjectError(8, [NSString stringWithFormat:
+                if (error) *error = TCInjectError(8, [NSString stringWithFormat:
                 @"could not hand the bulk session to the Duo worker: %@",
                 handoffError]);
             return NO;
@@ -193,10 +183,21 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
         krw_duo_detach_worker_io();
         RCDuoWorkerIOClose(&io);
         TCRestoreKernelBulkSession(handedBulkToDuo);
-        if (csPrepared) TCCSBlobRestore();
         if (error) *error = startError ?: TCInjectError(5, @"target executor session failed");
         return NO;
     }
+
+    // Proof of in-process code execution without AMFI LV: turn a fresh
+    // anonymous mapping into an XNU_USER_DEBUG executable page through its
+    // writable vm_map_entry flags, then call a tiny payload.
+    NSString *vmProbeSummary = nil;
+    NSError *vmProbeError = nil;
+    BOOL vmProbeOK = TCExecProbeRemote(proc.procAddress, &vmProbeSummary,
+                                       &vmProbeError);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCVMPROBE REMOTE %@: %@", vmProbeOK ? @"PASS" : @"FAIL",
+        vmProbeOK ? (vmProbeSummary ?: @"") :
+            (vmProbeError.localizedDescription ?: @"unknown")]);
 
     BOOL ok = NO;
     size_t length = strlen(path.UTF8String) + 1;
@@ -263,7 +264,6 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
         RCDuoWorkerIOClose(&io);
     }
     TCRestoreKernelBulkSession(handedBulkToDuo);
-    if (csPrepared) TCCSBlobRestore();
     if (!ok) {
         NSString *failure = operationError.localizedDescription ?: @"injection failed";
         TCTweakCoreWatcherLog([NSString stringWithFormat:
