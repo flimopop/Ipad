@@ -62,7 +62,7 @@
     [fm removeItemAtPath:self.markerPath error:nil];
 }
 
-- (BOOL)start:(NSError **error) {
+- (BOOL)start:(NSError **)error {
     if (self.ready) return YES;
     [TCVirtualFS.shared prepareDirectories:nil];
     NSString *machine = [self sysctlString:"hw.machine"];
