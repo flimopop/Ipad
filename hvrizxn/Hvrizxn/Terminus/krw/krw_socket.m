@@ -1,10 +1,12 @@
 #import "krw_internal.h"
 
+#import <dispatch/dispatch.h>
 #import <errno.h>
 #import <limits.h>
 #import <string.h>
 #import <sys/mman.h>
 #import <sys/socket.h>
+#import <sys/sysctl.h>
 #import <unistd.h>
 
 static NSString *const KRWSocketErrorDomain = @"com.0xjohnny.krw";
@@ -13,9 +15,26 @@ static const uint64_t kSocketScratchSpan = 0x40ULL;
 static const size_t kSocketWriteBufferLimit = 1U << 20;
 
 // A live heap pointer can contain PAC bits above its virtual-address bits. On
-// 42-bit iPhone kernels, bits 59:56 instead carry the MTE allocation tag that
-// the CPU checks on dereference. Strip PAC by rebuilding the canonical address,
-// but preserve that four-bit tag for every later kernel access.
+// 42-bit kernels with MTE, bits 59:56 carry the allocation tag the CPU checks
+// on dereference; preserve that nibble only on hardware that implements MTE.
+// On MTE-less wide-VA kernels (M2 iPad14,6, pre-A19 phones) those top bits are
+// PAC signature bits and must be stripped: re-injecting them produces a
+// non-canonical address that faults in the kernel copyout.
+static BOOL SocketUsesPointerTags(void) {
+    static dispatch_once_t once;
+    static BOOL usesTags;
+    dispatch_once(&once, ^{
+        int supported = 0;
+        size_t size = sizeof(supported);
+        if (sysctlbyname("hw.optional.arm.FEAT_MTE", &supported, &size,
+                         NULL, 0) != 0) {
+            supported = 0;
+        }
+        usesTags = supported != 0;
+    });
+    return usesTags;
+}
+
 static uint64_t SocketCanonicalPointer(uint64_t raw, uint32_t bits) {
     if (bits != 39 && bits != 42) return 0;
     const uint64_t mask = (UINT64_C(1) << bits) - 1;
@@ -25,17 +44,21 @@ static uint64_t SocketCanonicalPointer(uint64_t raw, uint32_t bits) {
 
 static uint64_t SocketPreflightPointer(uint64_t raw, uint32_t bits) {
     const uint64_t canonical = SocketCanonicalPointer(raw, bits);
-    const uint64_t tagMask = UINT64_C(0x0f00000000000000);
-    return bits == 42 ?
-        (canonical & ~tagMask) | (raw & tagMask) : canonical;
+    if (bits == 42 && SocketUsesPointerTags()) {
+        const uint64_t tagMask = UINT64_C(0x0f00000000000000);
+        return (canonical & ~tagMask) | (raw & tagMask);
+    }
+    return canonical;
 }
 
 static BOOL IsSocketPreflightPointer(uint64_t value, uint32_t bits) {
     const uint64_t canonical = SocketCanonicalPointer(value, bits);
     if (!canonical || canonical == UINT64_MAX) return NO;
-    const uint64_t tagMask = UINT64_C(0x0f00000000000000);
-    const uint64_t access = bits == 42 ?
-        (canonical & ~tagMask) | (value & tagMask) : canonical;
+    uint64_t access = canonical;
+    if (bits == 42 && SocketUsesPointerTags()) {
+        const uint64_t tagMask = UINT64_C(0x0f00000000000000);
+        access = (canonical & ~tagMask) | (value & tagMask);
+    }
     if (value != access) return NO;
     uint64_t top = canonical >> 32;
     return bits == 39 ?
