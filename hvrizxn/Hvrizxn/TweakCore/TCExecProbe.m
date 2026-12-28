@@ -341,6 +341,24 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
         @"TCVMPROBE REMOTE found entry=0x%llx scanned=%u %@",
         (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
 
+    /* Fault the page in as a plain anonymous RW page first. Marking the entry
+     * vme_xnu_user_debug before the first write makes the write fault ask the
+     * pmap for an XNU_USER_DEBUG frame, and that mapping is refused. */
+    callError = nil;
+    if (!krw_duo_general_write(va, kEPPayload, sizeof(kEPPayload),
+                               &callError)) {
+        if (error) *error = callError ?: EPError(26, @"target payload write failed");
+        return NO;
+    }
+    uint8_t readback[8] = {0};
+    NSError *rbError = nil;
+    BOOL rbOK = krw_duo_general_read(va, readback, sizeof(readback), &rbError);
+    uint64_t rbBytes = 0;
+    memcpy(&rbBytes, readback, sizeof(rbBytes));
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCVMPROBE REMOTE payload written 0x%016llx readback_ok=%d bytes=0x%016llx",
+        (unsigned long long)va, rbOK, (unsigned long long)rbBytes]);
+
     uint32_t oldFlags = 0, newFlags = 0;
     if (!EPPatchEntryFlags(kernel, entry, &oldFlags, &newFlags)) {
         if (error) *error = EPError(25, @"target vm_map flag patch failed");
@@ -350,13 +368,6 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
         @"TCVMPROBE REMOTE patched entry=0x%llx %@ -> %@",
         (unsigned long long)entry,
         EPDescribeFlags(oldFlags), EPDescribeFlags(newFlags)]);
-
-    callError = nil;
-    if (!krw_duo_general_write(va, kEPPayload, sizeof(kEPPayload),
-                               &callError)) {
-        if (error) *error = callError ?: EPError(26, @"target payload write failed");
-        return NO;
-    }
 
     /* Prefer the Mach trap (no MAC mprotect hook). Fall back to mprotect. */
     kern_return_t kr = KERN_FAILURE;
