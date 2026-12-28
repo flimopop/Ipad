@@ -1390,17 +1390,26 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
         (unsigned long long)allowsWord,
         (unsigned long long)(allowsWord & 1)]);
     if ((allowsWord & 1) == 0) {
-        uint64_t patchedWord = allowsWord | 1ULL;
-        BOOL txmWrote = [kernel writeBuffer:txm + 0x30
-                                       input:&patchedWord size:8];
-        uint64_t txmAfter = 0;
-        BOOL txmRead = EPRead(kernel, txm + 0x30, &txmAfter, 8);
+        uint64_t txmPte = 0;
+        BOOL txmPteOK = EPKernelLeafInfo(kernel, txm + 0x30, &txmPte);
+        BOOL txmWritable = txmPteOK && ((txmPte >> 7) & 1) == 0;
         TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"TCVMPROBE SELF txm direct write wrote=%d readOK=%d before=0x%llx after=0x%llx bit0=%llu",
-            txmWrote, txmRead, (unsigned long long)allowsWord,
-            (unsigned long long)txmAfter,
-            (unsigned long long)(txmAfter & 1)]);
-        if (txmWrote && txmRead && (txmAfter & 1)) allowsWord = txmAfter;
+            @"TCVMPROBE SELF txm pte ok=%d pte=0x%llx writable=%d",
+            txmPteOK, (unsigned long long)txmPte, txmWritable]);
+        BOOL txmWrote = NO, txmRead = NO;
+        uint64_t txmAfter = 0;
+        if (txmWritable) {
+            uint64_t patchedWord = allowsWord | 1ULL;
+            txmWrote = [kernel writeBuffer:txm + 0x30
+                                     input:&patchedWord size:8];
+            txmRead = EPRead(kernel, txm + 0x30, &txmAfter, 8);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE SELF txm direct write wrote=%d readOK=%d before=0x%llx after=0x%llx bit0=%llu",
+                txmWrote, txmRead, (unsigned long long)allowsWord,
+                (unsigned long long)txmAfter,
+                (unsigned long long)(txmAfter & 1)]);
+            if (txmWrote && txmRead && (txmAfter & 1)) allowsWord = txmAfter;
+        }
     }
     if ((allowsWord & 1) == 0) {
         TCTweakCoreWatcherLog(@"TCVMPROBE SELF deferred: TXM allowsInvalidCode=0, P_LPPWAIT armed; trying direct self ptrace");
@@ -1674,17 +1683,26 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, pid_t attachPid,
         (unsigned long long)allowsWord,
         (unsigned long long)(allowsWord & 1)]);
     if ((allowsWord & 1) == 0) {
-        uint64_t patchedWord = allowsWord | 1ULL;
-        BOOL txmWrote = [kernel writeBuffer:txm + 0x30
-                                       input:&patchedWord size:8];
-        uint64_t txmAfter = 0;
-        BOOL txmRead = EPRead(kernel, txm + 0x30, &txmAfter, 8);
+        uint64_t txmPte = 0;
+        BOOL txmPteOK = EPKernelLeafInfo(kernel, txm + 0x30, &txmPte);
+        BOOL txmWritable = txmPteOK && ((txmPte >> 7) & 1) == 0;
         TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"TCVMPROBE REMOTE txm direct write wrote=%d readOK=%d before=0x%llx after=0x%llx bit0=%llu",
-            txmWrote, txmRead, (unsigned long long)allowsWord,
-            (unsigned long long)txmAfter,
-            (unsigned long long)(txmAfter & 1)]);
-        if (txmWrote && txmRead && (txmAfter & 1)) allowsWord = txmAfter;
+            @"TCVMPROBE REMOTE txm pte ok=%d pte=0x%llx writable=%d",
+            txmPteOK, (unsigned long long)txmPte, txmWritable]);
+        BOOL txmWrote = NO, txmRead = NO;
+        uint64_t txmAfter = 0;
+        if (txmWritable) {
+            uint64_t patchedWord = allowsWord | 1ULL;
+            txmWrote = [kernel writeBuffer:txm + 0x30
+                                     input:&patchedWord size:8];
+            txmRead = EPRead(kernel, txm + 0x30, &txmAfter, 8);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE REMOTE txm direct write wrote=%d readOK=%d before=0x%llx after=0x%llx bit0=%llu",
+                txmWrote, txmRead, (unsigned long long)allowsWord,
+                (unsigned long long)txmAfter,
+                (unsigned long long)(txmAfter & 1)]);
+            if (txmWrote && txmRead && (txmAfter & 1)) allowsWord = txmAfter;
+        }
     }
     if ((allowsWord & 1) == 0) {
         /* SpringBoard uses the protobox SpringBoard profile, which allows
