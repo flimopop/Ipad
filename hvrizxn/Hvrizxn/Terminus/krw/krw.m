@@ -4150,6 +4150,69 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                 cleanupError.localizedDescription] : @""]
                          code:84 error:error];
     }
+
+    /* Re-verify the primary cache fields after the freeze writes. The
+     * host_statistics cache slot is shared kernel state; if the pointer or
+     * capacity changed between the ack probe and the freeze writes, the
+     * frozen check would dereference a stale pointer in kernel mode. Read
+     * the two fields back through the ack cache and restore them through
+     * the same bootstrap exact write if they drifted; bail cleanly if the
+     * repair does not hold. */
+    BOOL primaryCacheOK = NO;
+    for (int primaryAttempt = 0; primaryAttempt < 3; ++primaryAttempt) {
+        kern_return_t checkReturn = KERN_FAILURE;
+        mach_msg_type_number_t checkCount = 0;
+        NSData *check = HostStatisticsCacheCopy(_profile->bulkReadAckFlavor,
+            _profile->bulkReadAckCount, 1, &checkReturn, &checkCount);
+        uint64_t observedPtr = 0;
+        uint32_t observedCap = 0;
+        if (check.length >= sizeof(observedPtr)) {
+            memcpy(&observedPtr, check.bytes, sizeof(observedPtr));
+        }
+        if (check.length >= 12) {
+            memcpy(&observedCap, (const uint8_t *)check.bytes + 8,
+                   sizeof(observedCap));
+        }
+        if (check.length >= 12 && observedPtr == originalData &&
+            observedCap >= _profile->bulkReadCount) {
+            primaryCacheOK = YES;
+            break;
+        }
+        [self emit:[NSString stringWithFormat:
+            @"KBULK PRIMARY RECHECK attempt=%d ptr=%@ cap=%u expected=%@/%u",
+            primaryAttempt, Hex64(observedPtr), observedCap,
+            Hex64(originalData), _profile->bulkReadCount]];
+        NSError *repairError = nil;
+        BOOL ptrFixed = observedPtr == originalData;
+        if (!ptrFixed) {
+            ptrFixed = [self bootstrapWrite64AtAddress:primaryPointerField
+                                                  value:originalData
+                                                  error:&repairError];
+        }
+        BOOL capFixed = observedCap >= _profile->bulkReadCount;
+        if (!capFixed && ptrFixed) {
+            capFixed = [self bootstrapWrite64AtAddress:control + 0x20
+                                                  value:_profile->bulkReadCount
+                                                  error:&repairError];
+        }
+        if (!ptrFixed || !capFixed) {
+            [self emit:[NSString stringWithFormat:
+                @"KBULK PRIMARY REPAIR FAILED attempt=%d ptr=%d cap=%d err=%@",
+                primaryAttempt, ptrFixed, capFixed,
+                repairError.localizedDescription ?: @"unknown"]];
+            break;
+        }
+    }
+    if (!primaryCacheOK) {
+        NSError *cleanupError = nil;
+        BOOL cleaned = [self endBulkReadSessionWithError:&cleanupError];
+        return [self fail:[NSString stringWithFormat:
+            @"bulk primary cache drifted after freeze; cleanup=%@%@",
+            cleaned ? @"PASS" : @"FAIL",
+            cleanupError ? [NSString stringWithFormat:@" (%@)",
+                cleanupError.localizedDescription] : @""]
+                     code:84 error:error];
+    }
     NSData *frozen = HostStatisticsCacheCopy(
         _profile->bulkReadFlavor, _profile->bulkReadCount, 1,
         &hostReturn, &hostCount);
