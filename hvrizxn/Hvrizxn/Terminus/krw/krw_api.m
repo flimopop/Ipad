@@ -217,6 +217,32 @@ int krw_kwritebuf(uint64_t address, const void *input, size_t size) {
     }
 }
 
+int krw_kphys_alias(uint64_t physical, uint64_t *alias) {
+    NSRecursiveLock *lock = KRWAPILock();
+    [lock lock];
+    @try {
+        if (!alias || physical == 0) {
+            return KRWAPISetError(KRWStatusInvalidArgument,
+                @"kphys alias requires a physical page and output pointer");
+        }
+        if (!gContext) {
+            return KRWAPISetError(KRWStatusNotReady, @"KRW is not ready");
+        }
+        NSError *error = nil;
+        if (![gContext physicalAliasForAddress:physical alias:alias
+                                          error:&error]) {
+            return KRWAPISetError(KRWStatusPrimitiveFailed,
+                [NSString stringWithFormat:
+                    @"kphys alias %@ failed: %@", KRWHex64(physical),
+                    error.localizedDescription ?: gContext.lastError]);
+        }
+        KRWAPIClearError();
+        return KRWStatusOK;
+    } @finally {
+        [lock unlock];
+    }
+}
+
 BOOL krw_is_ready(void) {
     NSRecursiveLock *lock = KRWAPILock();
     [lock lock];

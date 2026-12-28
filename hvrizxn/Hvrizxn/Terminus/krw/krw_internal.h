@@ -140,6 +140,9 @@ typedef struct {
                  input:(const void *)input
                   size:(size_t)size
                  error:(NSError **)error;
+- (BOOL)physicalAliasForAddress:(uint64_t)physical
+                          alias:(uint64_t *)alias
+                          error:(NSError **)error;
 - (BOOL)aneWriteAtAddress:(uint64_t)address
                     input:(const void *)input
                      size:(size_t)size

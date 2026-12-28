@@ -325,6 +325,18 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         if (!hooked) {
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"SpringBoard hook deferred: %@", hookError.localizedDescription]);
+        } else {
+            TCProcessInfo *selfInfo = [TCProcess.shared
+                processForPID:getpid()];
+            if (selfInfo.procAddress) {
+                uint32_t lf = [k read32OrZero:selfInfo.procAddress + 0x448];
+                uint32_t fixed = lf & ~(0x400u | 0x800u);
+                BOOL wrote = [k writeBuffer:selfInfo.procAddress + 0x448
+                                      input:&fixed size:4];
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"SpringBoard hook attached us; cleared self lflag 0x%x -> 0x%x wrote=%d",
+                    lf, fixed, wrote]);
+            }
         }
         {
             NSString *selfProbe2Summary = nil;

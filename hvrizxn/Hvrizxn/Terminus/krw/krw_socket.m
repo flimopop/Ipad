@@ -1000,6 +1000,73 @@ typedef struct {
         restored ? @"succeeded" : @"failed"] code:92 error:error];
 }
 
+- (BOOL)physicalAliasForAddress:(uint64_t)physical
+                          alias:(uint64_t *)alias
+                          error:(NSError **)error {
+    if (!_socket.active || _socket.faulted || _socket.queueRestored) {
+        return [self fail:@"physical alias requires the active socket carrier"
+                     code:94 error:error];
+    }
+    const uint64_t pageMask = kSocketPageSize - 1;
+    const uint32_t vaBits = (_target.staticKernelBase >> 40) ==
+        UINT64_C(0xffffff) ? 39 : 42;
+    if (!alias || !physical || (physical & pageMask) != 0) {
+        return [self fail:@"physical alias requires a 16 KiB aligned page"
+                     code:94 error:error];
+    }
+    uint64_t rawTable = 0, rawCount = 0, countWord = 0;
+    NSError *operationError = nil;
+    if (![self readAtAddress:_target.socketApertureTablePointer + self.slide
+                      output:&rawTable size:8 error:&operationError] ||
+        ![self readAtAddress:_target.socketApertureCountPointer + self.slide
+                      output:&rawCount size:8 error:&operationError]) {
+        return [self fail:[NSString stringWithFormat:
+            @"physical aperture globals unreadable: %@",
+            operationError.localizedDescription ?: @"unknown"]
+                     code:94 error:error];
+    }
+    uint64_t paptTable = SocketPreflightPointer(rawTable, vaBits);
+    uint64_t countPointer = SocketPreflightPointer(rawCount, vaBits);
+    if (!IsSocketPreflightPointer(paptTable, vaBits) ||
+        !IsSocketPreflightPointer(countPointer, vaBits) ||
+        ![self readAtAddress:countPointer output:&countWord size:8
+                       error:&operationError] ||
+        countWord == 0 || countWord > 64) {
+        return [self fail:@"physical aperture table descriptors are invalid"
+                     code:94 error:error];
+    }
+    for (unsigned index = 0; index < (unsigned)countWord; ++index) {
+        uint64_t entry = paptTable + (uint64_t)index * 24;
+        uint64_t physStart = 0, rawVirtual = 0, pages = 0;
+        if (![self readAtAddress:entry output:&physStart size:8
+                           error:&operationError] ||
+            ![self readAtAddress:entry + 8 output:&rawVirtual size:8
+                           error:&operationError] ||
+            ![self readAtAddress:entry + 16 output:&pages size:8
+                           error:&operationError]) {
+            continue;
+        }
+        if (!physStart || (physStart & pageMask) != 0 || pages == 0 ||
+            pages > 0x100000) {
+            continue;
+        }
+        uint64_t span = pages * kSocketPageSize;
+        uint64_t virtStart = SocketMappingPointer(rawVirtual, vaBits);
+        if (!IsSocketMappingPointer(virtStart, vaBits) ||
+            (virtStart & pageMask) != 0) {
+            continue;
+        }
+        if (physical < physStart || physical - physStart >= span) continue;
+        uint64_t mapped = virtStart + (physical - physStart);
+        if (!IsSocketMappingPointer(mapped, vaBits)) continue;
+        *alias = mapped;
+        return YES;
+    }
+    return [self fail:[NSString stringWithFormat:
+        @"physical page %@ is absent from the aperture ranges",
+        KRWHex64(physical)] code:94 error:error];
+}
+
 - (BOOL)closeStableSocketCarrierWithError:(NSError **)error {
     if (!_socket.active) return YES;
     // The queue must have zero data bytes and no app-page links before the

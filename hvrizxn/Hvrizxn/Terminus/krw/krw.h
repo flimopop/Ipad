@@ -76,6 +76,11 @@ FOUNDATION_EXPORT int krw_kwritebuf(uint64_t kaddr,
                                     const void *input,
                                     size_t size);
 
+/* Translate a 16 KiB-aligned physical page to its kernel physical-aperture
+ * alias (the writable mapping XNU uses for page-table pages). Requires the
+ * stable socket carrier to be active. */
+FOUNDATION_EXPORT int krw_kphys_alias(uint64_t physical, uint64_t *alias);
+
 FOUNDATION_EXPORT BOOL krw_is_ready(void);
 FOUNDATION_EXPORT KRWInfo krw_info(void);
 FOUNDATION_EXPORT NSString *krw_last_error(void);
