@@ -4,6 +4,7 @@
 #import "TCWatcher.h"
 #import "duo_milestone.h"
 
+#import <crt_externs.h>
 #import <dlfcn.h>
 #import <errno.h>
 #import <limits.h>
@@ -473,7 +474,8 @@ static BOOL EPDirectAttachProbe(TCKernel *kernel, TCProcessInfo *selfInfo) {
     char *spawnArgs[3] = { exe, (char *)"--tc-dummy-child", NULL };
     pid_t child = 0;
     errno = 0;
-    int sr = posix_spawn(&child, exe, NULL, &attr, spawnArgs, environ);
+    int sr = posix_spawn(&child, exe, NULL, &attr, spawnArgs,
+                         *_NSGetEnviron());
     int sErr = errno;
     posix_spawnattr_destroy(&attr);
     TCTweakCoreWatcherLog([NSString stringWithFormat:
@@ -525,7 +527,7 @@ static BOOL EPDirectAttachProbe(TCKernel *kernel, TCProcessInfo *selfInfo) {
     allows = 0;
     if (txm >= 0xffff800000000000ULL && txm != ~0ULL)
         (void)EPRead(kernel, txm + 0x30, &allows, 8);
-    if (gEPLFlagOffset && selfInfo.procAddress) {
+    if (selfInfo.procAddress) {
         uint32_t lf = [kernel read32OrZero:selfInfo.procAddress + 0x448];
         uint32_t cf2 = childInfo.procAddress ?
             [kernel read32OrZero:childInfo.procAddress + 0x448] : 0;
