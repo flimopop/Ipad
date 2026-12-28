@@ -479,7 +479,7 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"TCVMPROBE REMOTE txm allows=0x%llx bit0=%llu",
         (unsigned long long)allowsWord,
-        (unsigned long long)(allowsWord & 1));
+        (unsigned long long)(allowsWord & 1)]);
     if ((allowsWord & 1) == 0) {
         uint8_t one = 1;
         BOOL wrote = [kernel writeBuffer:txm + 0x30 input:&one size:1];
