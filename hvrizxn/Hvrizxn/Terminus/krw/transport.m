@@ -1,6 +1,11 @@
 #import "transport.h"
 
 #import <dlfcn.h>
+
+extern void TCTweakCoreWatcherLog(NSString *line);
+static void KRWTransportDiag(NSString *line) {
+    TCTweakCoreWatcherLog([@"TRDIAG " stringByAppendingString:line]);
+}
 #import <objc/message.h>
 #import <unistd.h>
 
@@ -443,10 +448,12 @@ static BOOL KRWDirectLoadClonedModel(
         NSString *failure = nil;
         @try {
             @synchronized (self) {
+                KRWTransportDiag([NSString stringWithFormat:@"unload begin op=%@", KRWModelOperationName(ticket.operation)]);
                 ((BOOL (*)(id, SEL, id, id, unsigned int,
                            NSError **))objc_msgSend)(
                     _client, _unloadSelector, ticket.model, ticket.options,
                     _qos, &unloadError);
+                KRWTransportDiag([NSString stringWithFormat:@"unload done op=%@", KRWModelOperationName(ticket.operation)]);
                 handleAfter = ((uint64_t (*)(id, SEL))objc_msgSend)(
                     ticket.model, _handleSelector);
                 if (handleAfter == 0) {
@@ -863,17 +870,25 @@ static BOOL KRWDirectLoadClonedModel(
     }
     [admissionLock lock];
     @try {
+        KRWTransportDiag([NSString stringWithFormat:@"load enter op=%@", operationName]);
         /* During socket setup, the read carrier can exhaust its retries if
          * earlier setup stores are still unloading. Drain them before this
          * read. Other load paths keep their normal admission policy. */
         if (stopAfterObservedRead) {
+            KRWTransportDiag(@"load drain wait begin");
             BOOL drained = [self
                 drainPendingUnloadsWithTimeout:KRWLoadAdmissionTimeout
                                          error:error];
+            KRWTransportDiag([NSString stringWithFormat:@"load drain wait done ok=%d", drained]);
             if (!drained) return nil;
         }
+        KRWTransportDiag(@"load capacity wait begin");
         if (![self waitForLoadCapacityWithTimeout:KRWLoadAdmissionTimeout
-                                             error:error]) return nil;
+                                             error:error]) {
+            KRWTransportDiag(@"load capacity wait failed");
+            return nil;
+        }
+        KRWTransportDiag(@"load capacity wait done");
         @synchronized (self) {
             if (_useCloneTransport) {
                 return [self loadClonedModelData:data operation:operation
@@ -922,6 +937,7 @@ static BOOL KRWDirectLoadClonedModel(
             NSError *loadError = nil;
             BOOL loaded = NO;
             NSException *caught = nil;
+            KRWTransportDiag([NSString stringWithFormat:@"client loadModel begin op=%@", operationName]);
             for (NSUInteger attempt = 1;
                  attempt <= KRWLoadRetryLimit; ++attempt) {
                 loadError = nil;
@@ -948,6 +964,7 @@ static BOOL KRWDirectLoadClonedModel(
                 }
                 usleep(KRWLoadRetryDelayUS);
             }
+            KRWTransportDiag([NSString stringWithFormat:@"client loadModel done op=%@ attempt=%lu loaded=%d exc=%d", operationName, (unsigned long)KRWLoadRetryLimit, loaded, caught != nil]);
             KRWModelLoadResult *result = [KRWModelLoadResult new];
             result.loaded = loaded;
             result.exceptionRaised = caught != nil;
