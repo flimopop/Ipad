@@ -321,18 +321,32 @@ static BOOL EPEnsureLPPWait(TCKernel *kernel, uint64_t proc) {
     uint64_t addr = proc + (uint64_t)gEPLFlagOffset;
     uint32_t cur = [kernel read32OrZero:addr];
     uint32_t next = (cur & ~EP_P_LNOATTACH) | EP_P_LPPWAIT;
+    BOOL lfOK = YES;
     if (cur == next) {
         TCTweakCoreWatcherLog([NSString stringWithFormat:
             @"EPDIAG lflag already armed off=0x%x addr=0x%llx value=0x%x",
             gEPLFlagOffset, (unsigned long long)addr, cur]);
-        return YES;
+    } else {
+        BOOL wrote = [kernel writeBuffer:addr input:&next size:4];
+        uint32_t back = [kernel read32OrZero:addr];
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPDIAG lflag write off=0x%x addr=0x%llx cur=0x%x next=0x%x wrote=%d back=0x%x",
+            gEPLFlagOffset, (unsigned long long)addr, cur, next, wrote, back]);
+        lfOK = wrote && back == next;
     }
-    BOOL wrote = [kernel writeBuffer:addr input:&next size:4];
-    uint32_t back = [kernel read32OrZero:addr];
+    uint64_t pflagAddr = proc + (uint64_t)gEPLFlagOffset - 4;
+    uint32_t pflag = [kernel read32OrZero:pflagAddr];
+    uint32_t pflagNext = pflag & ~0x00000100u; /* P_SUGID */
+    BOOL pfWrote = YES;
+    if (pflagNext != pflag) {
+        pfWrote = [kernel writeBuffer:pflagAddr input:&pflagNext size:4];
+    }
+    uint32_t pflagBack = [kernel read32OrZero:pflagAddr];
     TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"EPDIAG lflag write off=0x%x addr=0x%llx cur=0x%x next=0x%x wrote=%d back=0x%x",
-        gEPLFlagOffset, (unsigned long long)addr, cur, next, wrote, back]);
-    return wrote && back == next;
+        @"EPDIAG pflag addr=0x%llx before=0x%x after=0x%x wrote=%d sugid=%u",
+        (unsigned long long)pflagAddr, pflag, pflagBack, pfWrote,
+        (pflagBack & 0x100u) ? 1 : 0]);
+    return lfOK && pfWrote && pflagBack == pflagNext;
 }
 
 BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
