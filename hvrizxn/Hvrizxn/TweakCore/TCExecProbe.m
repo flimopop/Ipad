@@ -1337,7 +1337,6 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
         EPDumpCredLabel(kernel, sbInfo.procAddress, "SpringBoard",
                         amfiSlot, sbSlot);
     }
-    EPForgeSpringBoardProcRO(kernel);
     void *page = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANON, -1, 0);
     if (page == MAP_FAILED) {
@@ -1390,6 +1389,19 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
         @"TCVMPROBE SELF txm allows=0x%llx bit0=%llu",
         (unsigned long long)allowsWord,
         (unsigned long long)(allowsWord & 1)]);
+    if ((allowsWord & 1) == 0) {
+        uint64_t patchedWord = allowsWord | 1ULL;
+        BOOL txmWrote = [kernel writeBuffer:txm + 0x30
+                                       input:&patchedWord size:8];
+        uint64_t txmAfter = 0;
+        BOOL txmRead = EPRead(kernel, txm + 0x30, &txmAfter, 8);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE SELF txm direct write wrote=%d readOK=%d before=0x%llx after=0x%llx bit0=%llu",
+            txmWrote, txmRead, (unsigned long long)allowsWord,
+            (unsigned long long)txmAfter,
+            (unsigned long long)(txmAfter & 1)]);
+        if (txmWrote && txmRead && (txmAfter & 1)) allowsWord = txmAfter;
+    }
     if ((allowsWord & 1) == 0) {
         TCTweakCoreWatcherLog(@"TCVMPROBE SELF deferred: TXM allowsInvalidCode=0, P_LPPWAIT armed; trying direct self ptrace");
         /* SpringBoard's protobox denies syscall-unix 26 (ptrace), so the
@@ -1661,6 +1673,19 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, pid_t attachPid,
         @"TCVMPROBE REMOTE txm allows=0x%llx bit0=%llu",
         (unsigned long long)allowsWord,
         (unsigned long long)(allowsWord & 1)]);
+    if ((allowsWord & 1) == 0) {
+        uint64_t patchedWord = allowsWord | 1ULL;
+        BOOL txmWrote = [kernel writeBuffer:txm + 0x30
+                                       input:&patchedWord size:8];
+        uint64_t txmAfter = 0;
+        BOOL txmRead = EPRead(kernel, txm + 0x30, &txmAfter, 8);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE REMOTE txm direct write wrote=%d readOK=%d before=0x%llx after=0x%llx bit0=%llu",
+            txmWrote, txmRead, (unsigned long long)allowsWord,
+            (unsigned long long)txmAfter,
+            (unsigned long long)(txmAfter & 1)]);
+        if (txmWrote && txmRead && (txmAfter & 1)) allowsWord = txmAfter;
+    }
     if ((allowsWord & 1) == 0) {
         /* SpringBoard uses the protobox SpringBoard profile, which allows
          * system-debug; launchd's platform profile denies it for initproc, so

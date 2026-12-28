@@ -301,8 +301,6 @@ typedef struct {
             savedQueue[1] =
                 (uint64_t)(uint32_t)(highWater * wasteFactor) << 32;
             savedQueue[2] = (uint64_t)(uint32_t)lowWater << 32;
-            [self emit:[NSString stringWithFormat:
-                @"KRW socket setup: limits ok high=%d", highWater]];
 
             page = mmap(NULL, kSocketPageSize, PROT_READ | PROT_WRITE,
                         MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -317,7 +315,6 @@ typedef struct {
                 break;
             }
             locked = YES;
-            [self emit:@"KRW socket setup: carrier page locked"];
             memset(page, 0, kSocketPageSize);
             uint64_t *marker = (uint64_t *)((uint8_t *)page + 0x300);
             *marker = originalMarker;
@@ -326,10 +323,8 @@ typedef struct {
             // page table. Walk three entries and accept a physical-aperture
             // alias only if the app's marker reads back from that address.
             uint64_t descriptor = 0;
-            [self emit:@"KRW socket setup: first kernel read begin"];
             if (!readWord(_target.socketPIDHashDescriptor + self.slide,
                           &descriptor, @"process hash descriptor")) break;
-            [self emit:@"KRW socket setup: first kernel read done"];
             unsigned shift = (unsigned)((descriptor >> 48) & 0xff);
             if (shift < 32 || shift > 63) {
                 failure = @"process hash descriptor has an invalid shift";
@@ -568,7 +563,6 @@ typedef struct {
                 break;
             }
 
-            [self emit:@"KRW socket setup: teardown read session begin"];
             NSError *sessionEndError = nil;
             if (![self endBulkReadSessionWithError:&sessionEndError]) {
                 failure = [NSString stringWithFormat:
@@ -577,7 +571,6 @@ typedef struct {
                 break;
             }
             setupReadSessionOpen = NO;
-            [self emit:@"KRW socket setup: read session closed"];
 
             KRWSocketMessageHeader *message =
                 (KRWSocketMessageHeader *)((uint8_t *)page + 0x100);

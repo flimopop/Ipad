@@ -222,7 +222,9 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             TCTweakCoreWatcherLog(
                 @"EPFORGE active; skipping daemon tracer probes");
         }
-        if (!selfProbeOK && !EPIsSpringBoardProcROForged()) {
+        static const BOOL kRunDaemonTracerProbes = NO;
+        if (!selfProbeOK && kRunDaemonTracerProbes &&
+            !EPIsSpringBoardProcROForged()) {
             typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
             sandbox_check_fn sc = (sandbox_check_fn)dlsym(RTLD_DEFAULT,
                                                           "sandbox_check");
