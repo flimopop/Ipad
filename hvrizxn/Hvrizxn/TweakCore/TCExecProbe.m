@@ -872,34 +872,102 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, pid_t attachPid,
                 errnoError.localizedDescription ?: @"none"]);
         }
         {
-            char mbuf[8192];
-            memset(mbuf, 0, sizeof(mbuf));
-            size_t mlen = sizeof(mbuf) - 1;
-            errno = 0;
-            int mret = sysctlbyname("kern.msgbuf", mbuf, &mlen, NULL, 0);
-            int merrno = errno;
-            BOOL sawAmfi = EPMemContains((const uint8_t *)mbuf,
-                                         mlen < sizeof(mbuf) ? mlen : sizeof(mbuf) - 1,
-                                         "AMFI:");
-            BOOL sawTaskForPid = EPMemContains((const uint8_t *)mbuf,
-                                               mlen < sizeof(mbuf) ? mlen : sizeof(mbuf) - 1,
-                                               "task_for_pid");
+            /* Read the kernel msgbuf ring directly (kern.msgbuf sysctl is
+             * denied in our sandbox). msgbufp lives at 0xfffffe000b646748
+             * (kernel __DATA, wrote it from sysctl_handle_msgbuf at
+             * 0xfffffe000b054148: adrp x22 + ldr x8,[x22,#0x748]). */
+            uint64_t msgbufGlobal = 0xfffffe000b646748ULL +
+                kernel.kernelSlide;
+            uint64_t msgbufRaw = 0, msgbufPtr = 0;
+            BOOL gOK = EPRead(kernel, msgbufGlobal, &msgbufRaw, 8);
+            msgbufPtr = EPNormalizePointer(msgbufRaw);
+            uint32_t mhdr[4] = {0};
+            uint64_t bufRaw = 0, bufPtr = 0;
+            BOOL hOK = gOK && EPIsKernelPointer(msgbufPtr) &&
+                EPRead(kernel, msgbufPtr, mhdr, 16) &&
+                EPRead(kernel, msgbufPtr + 16, &bufRaw, 8);
+            bufPtr = EPNormalizePointer(bufRaw);
+            uint32_t magic = mhdr[0], msize = mhdr[1];
+            uint32_t bufx = mhdr[2], bufr = mhdr[3];
             TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"TCVMPROBE REMOTE msgbuf ret=%d errno=%d len=%zu sawAMFI=%d sawTFP=%d",
-                mret, merrno, mlen, sawAmfi, sawTaskForPid]);
-            if (mret == 0 && sawAmfi) {
-                size_t total = mlen < sizeof(mbuf) - 1 ? mlen : sizeof(mbuf) - 1;
-                size_t start = total > 900 ? total - 900 : 0;
-                NSMutableString *tail = [NSMutableString string];
-                for (size_t i = start; i < total; ++i) {
-                    unsigned char c = (unsigned char)mbuf[i];
-                    if (c == '\n' || c == '\r' || c == '\t') c = ' ';
-                    if (c >= 32 && c < 127) [tail appendFormat:@"%c", c];
-                    else [tail appendString:@"."];
+                @"TCVMPROBE REMOTE msgbuf global=0x%llx raw=0x%llx ptr=0x%llx ok=%d magic=0x%x size=%u x=%u r=%u bufRaw=0x%llx bufPtr=0x%llx",
+                (unsigned long long)msgbufGlobal,
+                (unsigned long long)msgbufRaw,
+                (unsigned long long)msgbufPtr, hOK, magic, msize,
+                bufx, bufr, (unsigned long long)bufRaw,
+                (unsigned long long)bufPtr]);
+            if (hOK && magic == 0x063061 && msize >= 256 &&
+                msize <= (1U << 20) && EPIsKernelPointer(bufPtr) &&
+                bufx < msize) {
+                uint32_t tail = msize < 4096 ? msize : 4096;
+                uint32_t start = (bufx >= tail) ? (bufx - tail)
+                                                : (msize - (tail - bufx));
+                uint8_t *ring = (uint8_t *)malloc(tail);
+                if (ring) {
+                    BOOL rOK = NO;
+                    if (start < bufx) {
+                        rOK = EPRead(kernel, bufPtr + start, ring, tail);
+                    } else {
+                        size_t first = msize - start;
+                        rOK = EPRead(kernel, bufPtr + start, ring, first) &&
+                              EPRead(kernel, bufPtr, ring + first,
+                                     tail - first);
+                    }
+                    if (rOK) {
+                        int amfiHits = 0, tfpHits = 0;
+                        for (uint32_t i = 0; i + 5 < tail; ++i) {
+                            if (memcmp(ring + i, "AMFI:", 5) == 0) ++amfiHits;
+                            if (i + 13 < tail &&
+                                memcmp(ring + i, "task_for_pid", 12) == 0)
+                                ++tfpHits;
+                        }
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"TCVMPROBE REMOTE msgbuf ring start=%u tail=%u amfiHits=%d tfpHits=%d",
+                            start, tail, amfiHits, tfpHits]);
+                        for (uint32_t i = 0; i + 5 < tail; ++i) {
+                            BOOL isHit =
+                                memcmp(ring + i, "AMFI:", 5) == 0 ||
+                                (i + 12 < tail &&
+                                 memcmp(ring + i, "task_for_pid", 12) == 0);
+                            if (!isHit) continue;
+                            uint32_t from = i > 120 ? i - 120 : 0;
+                            uint32_t to = i + 260 < tail ? i + 260 : tail;
+                            NSMutableString *snip = [NSMutableString string];
+                            for (uint32_t k = from; k < to; ++k) {
+                                unsigned char c = ring[k];
+                                if (c == '\n' || c == '\r' || c == '\t')
+                                    c = ' ';
+                                if (c >= 32 && c < 127)
+                                    [snip appendFormat:@"%c", c];
+                                else
+                                    [snip appendString:@"."];
+                            }
+                            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                                @"TCVMPROBE REMOTE msgbuf hit@%u: %@",
+                                i, snip]);
+                            i += 5;
+                        }
+                    } else {
+                        TCTweakCoreWatcherLog(
+                            @"TCVMPROBE REMOTE msgbuf ring read failed");
+                    }
+                    free(ring);
                 }
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"TCVMPROBE REMOTE msgbuf tail: %@", tail]);
             }
+        }
+        {
+            TCProcessInfo *sbNow =
+                [TCProcess.shared processNamed:@"SpringBoard"];
+            uint32_t sf = 0, slf = 0;
+            if (sbNow.procAddress) {
+                sf = [kernel read32OrZero:sbNow.procAddress + 0x444];
+                slf = [kernel read32OrZero:sbNow.procAddress + 0x448];
+            }
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE REMOTE SpringBoard proc=0x%llx pflag=0x%x lflag=0x%x (traced=%u lnoattach=%u lppwait=%u)",
+                (unsigned long long)(sbNow.procAddress ?: 0), sf, slf,
+                (slf & 0x400) ? 1 : 0, (slf & 0x1000) ? 1 : 0,
+                (slf & 0x2000) ? 1 : 0]);
         }
         if (gEPLFlagOffset && selfInfo.procAddress) {
             uint32_t lf = [kernel read32OrZero:
