@@ -25,6 +25,8 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr,
 
 #define EP_CS_OPS_ENTITLEMENTS_BLOB 7
 #define EP_CS_OPS_DEBUGGED 0x10000000u
+#define EP_P_LTRACED   0x00000400u
+#define EP_P_LSIGEXC   0x00000800u
 #define EP_P_LNOATTACH 0x00001000u
 #define EP_P_LPPWAIT   0x00002000u
 
@@ -721,6 +723,40 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, pid_t attachPid,
             @"TCVMPROBE REMOTE ptrace(PT_ATTACHEXC, %d) ok=%d ret=0x%llx err=%@",
             (int)attachPid, ptraceOK, (unsigned long long)ptraceRet,
             ptraceError.localizedDescription ?: @"none"]);
+        {
+            uint64_t zeroArgs[8] = {0};
+            uint64_t errnoPtr = 0;
+            NSError *errnoError = nil;
+            BOOL errnoCallOK = krw_duo_general_call_name("__error", zeroArgs,
+                                                         &errnoPtr,
+                                                         &errnoError);
+            int32_t remoteErrno = -999;
+            BOOL errnoReadOK = NO;
+            if (errnoCallOK && errnoPtr) {
+                errnoReadOK = krw_duo_general_read(errnoPtr, &remoteErrno,
+                                                   sizeof(remoteErrno),
+                                                   &errnoError);
+            }
+            uint64_t remoteUid = ~0ULL;
+            NSError *uidError = nil;
+            BOOL uidOK = krw_duo_general_call_name("getuid", zeroArgs,
+                                                   &remoteUid, &uidError);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE REMOTE ptrace errno callOK=%d ptr=0x%llx readOK=%d errno=%d uidOK=%d targetUid=%llu localUid=%u err=%@",
+                errnoCallOK, (unsigned long long)errnoPtr, errnoReadOK,
+                remoteErrno, uidOK, (unsigned long long)remoteUid,
+                (unsigned)getuid(),
+                errnoError.localizedDescription ?: @"none"]);
+        }
+        if (gEPLFlagOffset && selfInfo.procAddress) {
+            uint32_t lf = [kernel read32OrZero:
+                selfInfo.procAddress + gEPLFlagOffset];
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE REMOTE self lflag after attach attempt=0x%x (traced=%u sigexc=%u lppwait=%u)",
+                lf, (lf & EP_P_LTRACED) ? 1 : 0,
+                (lf & EP_P_LSIGEXC) ? 1 : 0,
+                (lf & EP_P_LPPWAIT) ? 1 : 0]);
+        }
         usleep(50000);
         uint64_t afterWord = 0;
         BOOL afterOK = EPRead(kernel, txm + 0x30, &afterWord,
