@@ -4227,12 +4227,15 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                          code:84 error:error];
     }
 
+    // Buffer the journal and the transcript before the KBULK BEGIN line: after
+    // the final unload the next ANE request must follow within ~100 ms, so no
+    // fsync may sit between this emit and the first probe read.
+    [_transport beginBufferedJournal];
+    _bulkReadBufferedLogging = YES;
     [self emit:[NSString stringWithFormat:
         @"KBULK BEGIN control=%@ data=%@ flavor=%u count=%u window=0x%lx ack=1",
         Hex64(control), Hex64(originalData), _profile->bulkReadFlavor,
         _profile->bulkReadCount, (unsigned long)windowSize]];
-    [_transport beginBufferedJournal];
-    _bulkReadBufferedLogging = YES;
     return YES;
 }
 

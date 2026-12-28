@@ -18,5 +18,11 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT BOOL TCTweakCoreIsWatcherInvocation(void);
 FOUNDATION_EXPORT void TCTweakCoreRunWatcherIfRequested(void);
 FOUNDATION_EXPORT void TCTweakCoreWatcherLog(NSString *line);
+/// Holds watcher.log lines in memory (no open/fsync per line) until the
+/// matching end call flushes them in one write. Used around the bulk-session
+/// open and the first probe reads so no slow log flush stalls the ANE stack
+/// between the KBULK prelude and the next ANE request.
+FOUNDATION_EXPORT void TCTweakCoreWatcherLogDeferBegin(void);
+FOUNDATION_EXPORT void TCTweakCoreWatcherLogDeferEndAndFlush(void);
 
 NS_ASSUME_NONNULL_END

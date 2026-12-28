@@ -258,6 +258,9 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
     }
     TCProcessInfo *selfInfo =
         [TCProcess.shared processForPID:getpid()];
+    // Reads above are the first ANE traffic after the KBULK prelude; the
+    // transport is busy again, so the deferred log batch can go to disk now.
+    TCTweakCoreWatcherLogDeferEndAndFlush();
     if (!selfInfo || !selfInfo.procAddress) {
         if (error) *error = EPError(2, @"could not resolve own proc");
         return NO;

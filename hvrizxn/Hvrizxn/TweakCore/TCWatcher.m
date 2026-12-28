@@ -30,6 +30,8 @@ static const char *kTCWatcherEnd = ".\n__TC_END__\n";
 static pthread_once_t gTCWatcherLogOnce = PTHREAD_ONCE_INIT;
 static pthread_mutex_t gTCWatcherLogLock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *gTCWatcherLogPath;
+static NSMutableData *gTCWatcherLogDeferData;
+static NSInteger gTCWatcherLogDeferDepth = 0;
 static _Atomic BOOL gTCWatcherStarted = NO;
 
 static void TCLogInit(void) {
@@ -40,16 +42,52 @@ static void TCLogInit(void) {
         withIntermediateDirectories:YES attributes:nil error:nil];
 }
 
+void TCTweakCoreWatcherLogDeferBegin(void) {
+    pthread_once(&gTCWatcherLogOnce, TCLogInit);
+    pthread_mutex_lock(&gTCWatcherLogLock);
+    if (!gTCWatcherLogDeferData) {
+        gTCWatcherLogDeferData = [NSMutableData data];
+    }
+    if (gTCWatcherLogDeferDepth == 0) {
+        [gTCWatcherLogDeferData setLength:0];
+    }
+    gTCWatcherLogDeferDepth++;
+    pthread_mutex_unlock(&gTCWatcherLogLock);
+}
+
+void TCTweakCoreWatcherLogDeferEndAndFlush(void) {
+    pthread_once(&gTCWatcherLogOnce, TCLogInit);
+    pthread_mutex_lock(&gTCWatcherLogLock);
+    if (gTCWatcherLogDeferDepth > 0) gTCWatcherLogDeferDepth--;
+    if (gTCWatcherLogDeferDepth == 0 && gTCWatcherLogDeferData.length > 0) {
+        int fd = open(gTCWatcherLogPath.fileSystemRepresentation,
+                      O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            (void)write(fd, gTCWatcherLogDeferData.bytes,
+                        gTCWatcherLogDeferData.length);
+            (void)fsync(fd);
+            close(fd);
+        }
+        [gTCWatcherLogDeferData setLength:0];
+    }
+    pthread_mutex_unlock(&gTCWatcherLogLock);
+}
+
 void TCTweakCoreWatcherLog(NSString *line) {
     if (!line.length) return;
     pthread_once(&gTCWatcherLogOnce, TCLogInit);
     pthread_mutex_lock(&gTCWatcherLogLock);
     NSString *entry = [NSString stringWithFormat:@"[%ld] %@\n",
         (long)time(NULL), line];
+    NSData *data = [entry dataUsingEncoding:NSUTF8StringEncoding];
+    if (gTCWatcherLogDeferDepth > 0 && gTCWatcherLogDeferData) {
+        [gTCWatcherLogDeferData appendData:data];
+        pthread_mutex_unlock(&gTCWatcherLogLock);
+        return;
+    }
     int fd = open(gTCWatcherLogPath.fileSystemRepresentation,
                   O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
-        NSData *data = [entry dataUsingEncoding:NSUTF8StringEncoding];
         (void)write(fd, data.bytes, data.length);
         (void)fsync(fd);
         close(fd);

@@ -1,4 +1,5 @@
 #import "TCKernel.h"
+#import "TCWatcher.h"
 #import "TCVirtualFS.h"
 #import "../Terminus/krw/krw.h"
 #import "../Terminus/krw/target_profile.h"
@@ -107,10 +108,19 @@
     [boot writeToFile:self.markerPath atomically:YES
              encoding:NSUTF8StringEncoding error:nil];
     if (info.bulkReadWindowSize != 0) {
+        // The KBULK prelude ends with an ANE unload; the next ANE request has
+        // to follow within ~100 ms or the aned transport dies (observed twice,
+        // 121-123 ms after KBULK BEGIN). Hold every log line in memory until
+        // the first probe reads have started so no fsync sits in that window.
+        TCTweakCoreWatcherLogDeferBegin();
         int begin = krw_kread_bulk_session_begin();
-        if (begin == KRWStatusOK) _bulkOpen = YES;
-        else [self emit:[NSString stringWithFormat:
-            @"[TweakCore] bulk session begin failed: %@", krw_last_error()]];
+        if (begin == KRWStatusOK) {
+            _bulkOpen = YES;
+        } else {
+            [self emit:[NSString stringWithFormat:
+                @"[TweakCore] bulk session begin failed: %@", krw_last_error()]];
+            TCTweakCoreWatcherLogDeferEndAndFlush();
+        }
     }
     _ready = YES;
     [self emit:[NSString stringWithFormat:
