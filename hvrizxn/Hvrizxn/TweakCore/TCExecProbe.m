@@ -457,6 +457,22 @@ static BOOL EPDirectAttachProbe(TCKernel *kernel, TCProcessInfo *selfInfo) {
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"EPATTACH exe ret=%d path=%s", pathRet, exe]);
 
+    {
+        typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
+        sandbox_check_fn sc = (sandbox_check_fn)dlsym(RTLD_DEFAULT,
+                                                      "sandbox_check");
+        errno = 0;
+        int sd = sc ? sc(getpid(), "system-debug", 0) : -99;
+        int sdErr = errno;
+        errno = 0;
+        int pe = sc ? sc(getpid(), "process-exec", 1, exe) : -99;
+        int peErr = errno;
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPATTACH sandbox_check fn=%d system-debug=%d errno=%d process-exec=%d errno=%d",
+            sc != NULL, sd, sdErr, pe, peErr]);
+    }
+
+    EPMsgbuf fkPre = EPMsgbufSnapshot(kernel);
     errno = 0;
     pid_t fk = fork();
     int fkErr = errno;
@@ -467,7 +483,9 @@ static BOOL EPDirectAttachProbe(TCKernel *kernel, TCProcessInfo *selfInfo) {
     }
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"EPATTACH fork ret=%d errno=%d", (int)fk, fkErr]);
+    EPLogMsgbufDelta(kernel, fkPre, @"fork");
 
+    EPMsgbuf spPre = EPMsgbufSnapshot(kernel);
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
     posix_spawnattr_setflags(&attr, 0);
@@ -481,6 +499,7 @@ static BOOL EPDirectAttachProbe(TCKernel *kernel, TCProcessInfo *selfInfo) {
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"EPATTACH spawn ret=%d errno=%d child=%d", sr, sErr,
         (int)child]);
+    EPLogMsgbufDelta(kernel, spPre, @"spawn");
 
     uint64_t txm = 0, allows = 0;
     if (selfInfo.procAddress) {
@@ -498,8 +517,67 @@ static BOOL EPDirectAttachProbe(TCKernel *kernel, TCProcessInfo *selfInfo) {
     }
     if (sr != 0 || child <= 0) {
         TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"EPATTACH spawn failed; self txm=0x%llx allows=0x%llx",
+            @"EPATTACH spawn failed; trying SpringBoard as ptrace target; self txm=0x%llx allows=0x%llx",
             (unsigned long long)txm, (unsigned long long)allows]);
+        TCProcessInfo *sbInfo =
+            [TCProcess.shared processNamed:@"SpringBoard"];
+        if (sbInfo.procAddress && sbInfo.pid > 1) {
+            uint32_t sflag = [kernel read32OrZero:sbInfo.procAddress + 0x444];
+            uint32_t slf = [kernel read32OrZero:sbInfo.procAddress + 0x448];
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPATTACH target SpringBoard pid=%d proc=0x%llx pflag=0x%x lflag=0x%x",
+                (int)sbInfo.pid, (unsigned long long)sbInfo.procAddress,
+                sflag, slf]);
+            EPMsgbuf sbPre = EPMsgbufSnapshot(kernel);
+            errno = 0;
+            int ar2 = ptrace(14 /* PT_ATTACHEXC */, sbInfo.pid, NULL, 0);
+            int aErr2 = errno;
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPATTACH ptrace(PT_ATTACHEXC, SpringBoard %d) ret=%d errno=%d",
+                (int)sbInfo.pid, ar2, aErr2]);
+            EPLogMsgbufDelta(kernel, sbPre, @"self->SpringBoard");
+            allows = 0;
+            if (txm >= 0xffff800000000000ULL && txm != ~0ULL)
+                (void)EPRead(kernel, txm + 0x30, &allows, 8);
+            if (selfInfo.procAddress) {
+                uint32_t lf = [kernel read32OrZero:
+                    selfInfo.procAddress + 0x448];
+                uint32_t slf2 = [kernel read32OrZero:
+                    sbInfo.procAddress + 0x448];
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPATTACH after SB attach self lflag=0x%x SB lflag=0x%x self txm=0x%llx allows=0x%llx bit0=%llu",
+                    lf, slf2, (unsigned long long)txm,
+                    (unsigned long long)allows,
+                    (unsigned long long)(allows & 1)]);
+            }
+            if (ar2 == 0) {
+                int detachRet = -1, detachErr = 0;
+                for (int i = 0; i < 60; ++i) {
+                    errno = 0;
+                    detachRet = ptrace(11 /* PT_DETACH */, sbInfo.pid,
+                                       (void *)1, 0);
+                    detachErr = errno;
+                    if (detachRet == 0) {
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"EPATTACH SpringBoard detach ok attempt=%d", i]);
+                        break;
+                    }
+                    usleep(25000);
+                }
+                if (detachRet != 0) {
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"EPATTACH SpringBoard detach FAILED ret=%d errno=%d; clearing flags via KRW",
+                        detachRet, detachErr]);
+                    uint32_t restored = slf & ~(0x400u | 0x800u | 0x2000u);
+                    (void)[kernel writeBuffer:sbInfo.procAddress + 0x448
+                                        input:&restored size:4];
+                }
+                uint32_t slfAfter = [kernel read32OrZero:
+                    sbInfo.procAddress + 0x448];
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPATTACH SpringBoard lflag after=0x%x", slfAfter]);
+            }
+        }
         return (allows & 1) != 0;
     }
 
