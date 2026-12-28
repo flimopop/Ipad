@@ -10,7 +10,7 @@ on:
 jobs:
   ipa:
     # Xcode 27 + iOS 27 SDK (the 27.x vm_statistics64 is 0x1a0 bytes).
-    runs-on: xcode-27
+    runs-on: macos-26
     defaults:
       run:
         working-directory: hvrizxn
