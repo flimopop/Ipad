@@ -7,6 +7,8 @@
 
 #import <crt_externs.h>
 #import <dispatch/dispatch.h>
+#import <pthread.h>
+#import "offsets_24a94425.h"
 #import <dlfcn.h>
 #import <errno.h>
 #import <limits.h>
@@ -1509,15 +1511,90 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                 (unsigned long long)savedPptrRaw, savedPpid]);
             __block int saRet = -999;
             __block int saErr = 0;
-            dispatch_async(dispatch_get_global_queue(
-                QOS_CLASS_USER_INITIATED, 0), ^{
-                errno = 0;
-                int r = ptrace(14 /* PT_ATTACHEXC */, getpid(), NULL, 0);
-                int e = errno;
-                __sync_synchronize();
-                saRet = r;
-                saErr = e;
-            });
+            BOOL helperFromRO = NO;
+            uint64_t helperTask = EPTaskForProc(kernel,
+                selfInfo.procAddress, &helperFromRO);
+            const KRWDuoRemoteCallOffsets *duoOff =
+                KRWDuoRemoteCallOffsetsForCurrentTarget();
+            if (!helperTask || !duoOff) {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"TCVMPROBE SELF helper setup missing task=0x%llx off=%d",
+                    (unsigned long long)helperTask, duoOff != NULL]);
+            } else {
+                dispatch_async(dispatch_get_global_queue(
+                    QOS_CLASS_USER_INITIATED, 0), ^{
+                    uint64_t myCtid = 0;
+                    (void)pthread_threadid_np(NULL, &myCtid);
+                    const uint32_t stopBit = 0x10000u;
+                    usleep(300000);
+                    uint64_t listHead = helperTask + duoOff->task_threads;
+                    uint64_t scan = 0;
+                    (void)EPRead(kernel, listHead, &scan, 8);
+                    uint64_t savedAddrs[96] = {0};
+                    uint32_t savedMasks[96] = {0};
+                    int savedCount = 0;
+                    uint64_t helperThr = 0;
+                    for (int i = 0; i < 96 && scan; ++i) {
+                        uint64_t thr = EPNormalizePointer(scan);
+                        if (!EPIsKernelPointer(thr)) break;
+                        uint32_t ctid = 0;
+                        (void)EPRead(kernel, thr + duoOff->thread_ctid,
+                                     &ctid, 4);
+                        uint64_t uth = thr + duoOff->thread_size;
+                        uint64_t maskAddr = uth + duoOff->uthread_sigmask;
+                        uint32_t mask = 0;
+                        (void)EPRead(kernel, maskAddr, &mask, 4);
+                        if (savedCount < 96) {
+                            savedAddrs[savedCount] = maskAddr;
+                            savedMasks[savedCount] = mask;
+                            savedCount++;
+                        }
+                        BOOL isMe = ((uint32_t)myCtid == ctid);
+                        if (isMe) helperThr = thr;
+                        uint32_t nm = isMe ? (mask & ~stopBit)
+                                           : (mask | stopBit);
+                        if (nm != mask) {
+                            (void)[kernel writeBuffer:maskAddr
+                                                 input:&nm size:4];
+                        }
+                        uint64_t next = 0;
+                        if (!EPRead(kernel, thr +
+                                    duoOff->thread_task_threads,
+                                    &next, 8)) break;
+                        next = EPNormalizePointer(next);
+                        if (!next || next == thr || next == listHead) break;
+                        scan = next;
+                    }
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"TCVMPROBE SELF helper ctid=0x%llx found=%d threads=%d masksSet calling ptrace now",
+                        (unsigned long long)myCtid, helperThr != 0,
+                        savedCount]);
+                    errno = 0;
+                    int r = ptrace(14 /* PT_ATTACHEXC */, getpid(), NULL, 0);
+                    int e = errno;
+                    __sync_synchronize();
+                    saRet = r;
+                    saErr = e;
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"TCVMPROBE SELF helper ptrace returned ret=%d errno=%d",
+                        r, e]);
+                    if (helperThr) {
+                        uint64_t uth = helperThr + duoOff->thread_size;
+                        uint32_t pend = 0;
+                        (void)EPRead(kernel, uth + 0xf4, &pend, 4);
+                        pend &= ~stopBit;
+                        (void)[kernel writeBuffer:uth + 0xf4
+                                             input:&pend size:4];
+                    }
+                    for (int i = 0; i < savedCount; ++i) {
+                        uint32_t m = savedMasks[i];
+                        (void)[kernel writeBuffer:savedAddrs[i]
+                                             input:&m size:4];
+                    }
+                    TCTweakCoreWatcherLog(
+                        @"TCVMPROBE SELF helper masks restored");
+                });
+            }
             for (int tick = 0; tick < 12; ++tick) {
                 usleep(100000);
                 uint64_t curAllows = 0;
