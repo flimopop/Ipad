@@ -12,6 +12,7 @@
 #import <string.h>
 #import <sys/wait.h>
 #import <sys/mman.h>
+#import <sys/sysctl.h>
 #import <unistd.h>
 
 /* mach_vm_protect is a Mach trap stub exported by libsystem_kernel; the
@@ -508,6 +509,24 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                     slot, (unsigned long long)hook]);
             }
         }
+        {
+            uint64_t logPtrAddr = 0xfffffe00080dc918ULL + kernel.kernelSlide;
+            uint64_t logPtrRaw = 0, logPtr = 0;
+            uint32_t beforeFlag = 0, afterFlag = 0, one = 1;
+            BOOL ptrOK = EPRead(kernel, logPtrAddr, &logPtrRaw, 8);
+            logPtr = EPNormalizePointer(logPtrRaw);
+            BOOL w = NO;
+            if (ptrOK && EPIsKernelPointer(logPtr)) {
+                (void)EPRead(kernel, logPtr, &beforeFlag, 4);
+                w = [kernel writeBuffer:logPtr input:&one size:4];
+                (void)EPRead(kernel, logPtr, &afterFlag, 4);
+            }
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPDIAG amfiLog ptrAddr=0x%llx raw=0x%llx ptr=0x%llx before=%u wrote=%d after=%u",
+                (unsigned long long)logPtrAddr,
+                (unsigned long long)logPtrRaw,
+                (unsigned long long)logPtr, beforeFlag, w, afterFlag]);
+        }
         uint64_t launchdRaw = 0, launchdProc = 0;
         if (EPRead(kernel, selfInfo.procAddress + 0x10, &launchdRaw, 8)) {
             launchdProc = EPNormalizePointer(launchdRaw);
@@ -851,6 +870,36 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, pid_t attachPid,
                 remoteErrno, uidOK, (unsigned long long)remoteUid,
                 (unsigned)getuid(),
                 errnoError.localizedDescription ?: @"none"]);
+        }
+        {
+            char mbuf[8192];
+            memset(mbuf, 0, sizeof(mbuf));
+            size_t mlen = sizeof(mbuf) - 1;
+            errno = 0;
+            int mret = sysctlbyname("kern.msgbuf", mbuf, &mlen, NULL, 0);
+            int merrno = errno;
+            BOOL sawAmfi = EPMemContains((const uint8_t *)mbuf,
+                                         mlen < sizeof(mbuf) ? mlen : sizeof(mbuf) - 1,
+                                         "AMFI:");
+            BOOL sawTaskForPid = EPMemContains((const uint8_t *)mbuf,
+                                               mlen < sizeof(mbuf) ? mlen : sizeof(mbuf) - 1,
+                                               "task_for_pid");
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE REMOTE msgbuf ret=%d errno=%d len=%zu sawAMFI=%d sawTFP=%d",
+                mret, merrno, mlen, sawAmfi, sawTaskForPid]);
+            if (mret == 0 && sawAmfi) {
+                size_t total = mlen < sizeof(mbuf) - 1 ? mlen : sizeof(mbuf) - 1;
+                size_t start = total > 900 ? total - 900 : 0;
+                NSMutableString *tail = [NSMutableString string];
+                for (size_t i = start; i < total; ++i) {
+                    unsigned char c = (unsigned char)mbuf[i];
+                    if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                    if (c >= 32 && c < 127) [tail appendFormat:@"%c", c];
+                    else [tail appendString:@"."];
+                }
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"TCVMPROBE REMOTE msgbuf tail: %@", tail]);
+            }
         }
         if (gEPLFlagOffset && selfInfo.procAddress) {
             uint32_t lf = [kernel read32OrZero:
