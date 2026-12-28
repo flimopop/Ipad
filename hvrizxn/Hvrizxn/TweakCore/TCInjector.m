@@ -200,9 +200,15 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
             (vmProbeError.localizedDescription ?: @"unknown")]);
 
     BOOL ok = NO;
-    /* If the exec probe failed, the target is being torn down by the
-     * code-signing violation; do not issue more remote calls against it. */
-    if (vmProbeOK) {
+    /* If the exec probe failed, only continue when the target survived the
+     * fault (CS_KILL cleared by cs_allow_invalid); otherwise it is being torn
+     * down and more remote calls against it could hit freed kernel objects. */
+    BOOL probeTargetAlive = [TCProcess.shared processForPID:pid] != nil;
+    if (!vmProbeOK) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"Probe failed; target pid=%d alive=%d", pid, probeTargetAlive]);
+    }
+    if (vmProbeOK || probeTargetAlive) {
     size_t length = strlen(path.UTF8String) + 1;
     uint64_t mallocArgs[8] = {length, 0, 0, 0, 0, 0, 0, 0};
     uint64_t remoteString = 0;
