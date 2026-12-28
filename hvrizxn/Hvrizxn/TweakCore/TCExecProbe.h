@@ -12,6 +12,7 @@ FOUNDATION_EXPORT BOOL TCExecProbeSelfTest(NSString * _Nullable * _Nullable summ
  * general session. The mapping, payload write, protection change and call
  * all happen inside the target process via RemoteCall. */
 FOUNDATION_EXPORT BOOL TCExecProbeRemote(uint64_t targetProcAddress,
+                                         pid_t attachPid,
                                          NSString * _Nullable * _Nullable summary,
                                          NSError * _Nullable * _Nullable error);
 

@@ -192,8 +192,8 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
     // writable vm_map_entry flags, then call a tiny payload.
     NSString *vmProbeSummary = nil;
     NSError *vmProbeError = nil;
-    BOOL vmProbeOK = TCExecProbeRemote(proc.procAddress, &vmProbeSummary,
-                                       &vmProbeError);
+    BOOL vmProbeOK = TCExecProbeRemote(proc.procAddress, getpid(),
+                                       &vmProbeSummary, &vmProbeError);
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"TCVMPROBE REMOTE %@: %@", vmProbeOK ? @"PASS" : @"FAIL",
         vmProbeOK ? (vmProbeSummary ?: @"") :
@@ -208,7 +208,7 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
         TCTweakCoreWatcherLog([NSString stringWithFormat:
             @"Probe failed; target pid=%d alive=%d", pid, probeTargetAlive]);
     }
-    if (vmProbeOK || probeTargetAlive) {
+    if (vmProbeOK) {
     size_t length = strlen(path.UTF8String) + 1;
     uint64_t mallocArgs[8] = {length, 0, 0, 0, 0, 0, 0, 0};
     uint64_t remoteString = 0;

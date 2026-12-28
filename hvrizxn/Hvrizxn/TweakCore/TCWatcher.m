@@ -215,10 +215,6 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 @"TCVMPROBE SELF %@: %@", selfProbeOK ? @"PASS" : @"FAIL",
                 selfProbeOK ? (selfProbeSummary ?: @"") :
                     (selfProbeError.localizedDescription ?: @"unknown")]);
-            if (!selfProbeOK) {
-                return [NSString stringWithFormat:@"ERR self probe: %@",
-                    selfProbeError.localizedDescription ?: @"unknown"];
-            }
         }
         NSError *hookError = nil;
         BOOL hooked = NO;
@@ -236,6 +232,16 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         if (!hooked) {
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"SpringBoard hook deferred: %@", hookError.localizedDescription]);
+        }
+        {
+            NSString *selfProbe2Summary = nil;
+            NSError *selfProbe2Error = nil;
+            BOOL selfProbe2OK = TCExecProbeSelfTest(&selfProbe2Summary,
+                                                    &selfProbe2Error);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE SELF2 %@: %@", selfProbe2OK ? @"PASS" : @"FAIL",
+                selfProbe2OK ? (selfProbe2Summary ?: @"") :
+                    (selfProbe2Error.localizedDescription ?: @"unknown")]);
         }
         return [NSString stringWithFormat:@"OK slide=0x%llx base=0x%llx",
             k.kernelSlide, k.kernelBase];
