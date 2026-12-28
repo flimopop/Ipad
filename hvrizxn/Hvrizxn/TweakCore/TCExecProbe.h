@@ -22,4 +22,9 @@ FOUNDATION_EXPORT BOOL TCExecProbeRemote(uint64_t targetProcAddress,
  * set and sandbox_check("system-debug") allowed; returns candidate names. */
 FOUNDATION_EXPORT NSArray<NSString *> *EPCollectMaskTracerCandidates(TCKernel *kernel);
 
+/* Temporary SpringBoard p_proc_ro forgery (syscall_filter_mask=NULL) used to
+ * let SpringBoard call ptrace without the protobox syscall allowlist. */
+FOUNDATION_EXPORT BOOL EPIsSpringBoardProcROForged(void);
+FOUNDATION_EXPORT void EPRestoreSpringBoardProcRO(TCKernel *kernel);
+
 NS_ASSUME_NONNULL_END

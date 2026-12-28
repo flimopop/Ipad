@@ -243,6 +243,16 @@ int krw_kphys_alias(uint64_t physical, uint64_t *alias) {
     }
 }
 
+uint64_t krw_kcarrier_page_alias(void) {
+    NSRecursiveLock *lock = KRWAPILock();
+    [lock lock];
+    @try {
+        return gContext ? [gContext carrierPageAlias] : 0;
+    } @finally {
+        [lock unlock];
+    }
+}
+
 BOOL krw_is_ready(void) {
     NSRecursiveLock *lock = KRWAPILock();
     [lock lock];

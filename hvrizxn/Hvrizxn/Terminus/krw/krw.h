@@ -81,6 +81,10 @@ FOUNDATION_EXPORT int krw_kwritebuf(uint64_t kaddr,
  * stable socket carrier to be active. */
 FOUNDATION_EXPORT int krw_kphys_alias(uint64_t physical, uint64_t *alias);
 
+/* Kernel physical-aperture alias of the socket carrier's app-owned 16 KiB
+ * page (0 until the stable socket carrier is active). */
+FOUNDATION_EXPORT uint64_t krw_kcarrier_page_alias(void);
+
 FOUNDATION_EXPORT BOOL krw_is_ready(void);
 FOUNDATION_EXPORT KRWInfo krw_info(void);
 FOUNDATION_EXPORT NSString *krw_last_error(void);

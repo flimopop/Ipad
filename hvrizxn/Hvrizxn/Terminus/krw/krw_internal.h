@@ -72,6 +72,7 @@ typedef struct {
     int fds[2];
     void * _Nullable page;
     uint64_t kernelSocket;
+    uint64_t pageAlias;
     uint64_t savedQueue[6];
     BOOL active;
     BOOL queueRestored;
@@ -143,6 +144,7 @@ typedef struct {
 - (BOOL)physicalAliasForAddress:(uint64_t)physical
                           alias:(uint64_t *)alias
                           error:(NSError **)error;
+- (uint64_t)carrierPageAlias;
 - (BOOL)aneWriteAtAddress:(uint64_t)address
                     input:(const void *)input
                      size:(size_t)size

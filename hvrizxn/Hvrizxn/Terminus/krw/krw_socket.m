@@ -769,6 +769,7 @@ typedef struct {
             _socket.fds[0] = fds[0];
             _socket.fds[1] = fds[1];
             _socket.kernelSocket = socketAddress;
+            _socket.pageAlias = pageAlias;
             memcpy(_socket.savedQueue, savedQueue, sizeof(savedQueue));
             _socket.active = YES;
         } else {
@@ -998,6 +999,13 @@ typedef struct {
         @"stable socket write failed (%@); rollback=%@",
         operationError.localizedDescription ?: @"unknown",
         restored ? @"succeeded" : @"failed"] code:92 error:error];
+}
+
+- (uint64_t)carrierPageAlias {
+    if (!_socket.active || _socket.faulted || _socket.queueRestored) {
+        return 0;
+    }
+    return _socket.pageAlias;
 }
 
 - (BOOL)physicalAliasForAddress:(uint64_t)physical

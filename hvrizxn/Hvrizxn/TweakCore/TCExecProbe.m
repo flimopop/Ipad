@@ -984,6 +984,99 @@ static BOOL EPTryPatchSandboxSyscallHook(TCKernel *kernel) {
     return ok && backVA == 0;
 }
 
+/* Point SpringBoard's p_proc_ro at a copy stored in the carrier page's
+ * kernel aperture alias with syscall_filter_mask = NULL. unix_syscall then
+ * skips mac_proc_check_syscall_unix for SpringBoard (systemcalls.c:161),
+ * letting its Duo session call ptrace without the protobox allowlist.
+ * AMFI's run_cs_invalid check denies SpringBoard (no get-task-allow), so
+ * cs_allow_invalid(SpringBoard) returns before touching the forged proc_ro;
+ * Hvrizxn (get-task-allow + developer mode) still gets TXM allowsInvalidCode. */
+static BOOL gEPProcROForged = NO;
+static BOOL gEPForgeAttempted = NO;
+static uint64_t gEPSpringBoardProcAddr = 0;
+static uint64_t gEPSpringBoardRealRO = 0;
+
+BOOL EPIsSpringBoardProcROForged(void) {
+    return gEPProcROForged;
+}
+
+void EPRestoreSpringBoardProcRO(TCKernel *kernel) {
+    if (!gEPProcROForged || !gEPSpringBoardProcAddr || !kernel.ready) return;
+    BOOL wrote = [kernel writeBuffer:gEPSpringBoardProcAddr + 0x18
+                               input:&gEPSpringBoardRealRO size:8];
+    uint64_t back = 0;
+    BOOL readOK = EPRead(kernel, gEPSpringBoardProcAddr + 0x18, &back, 8);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPFORGE restored p_proc_ro wrote=%d back=0x%llx ok=%d",
+        wrote, (unsigned long long)back,
+        readOK && back == gEPSpringBoardRealRO]);
+    if (wrote && readOK && back == gEPSpringBoardRealRO) {
+        gEPProcROForged = NO;
+    }
+}
+
+static BOOL EPForgeSpringBoardProcRO(TCKernel *kernel) {
+    if (gEPProcROForged) return YES;
+    if (gEPForgeAttempted) return NO;
+    gEPForgeAttempted = YES;
+    TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
+    if (!sb.procAddress) {
+        TCTweakCoreWatcherLog(@"EPFORGE SpringBoard proc missing");
+        return NO;
+    }
+    uint64_t rawRO = 0;
+    if (!EPRead(kernel, sb.procAddress + 0x18, &rawRO, 8)) return NO;
+    uint64_t realRO = EPNormalizePointer(rawRO);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPFORGE sb=%d proc=0x%llx rawRO=0x%llx norm=0x%llx",
+        sb.pid, (unsigned long long)sb.procAddress,
+        (unsigned long long)rawRO, (unsigned long long)realRO]);
+    if (rawRO != realRO || !EPIsKernelPointer(realRO)) {
+        TCTweakCoreWatcherLog(@"EPFORGE p_proc_ro looks signed/tagged; aborting");
+        return NO;
+    }
+    uint64_t alias = krw_kcarrier_page_alias();
+    if (!alias) {
+        TCTweakCoreWatcherLog(@"EPFORGE carrier page alias unavailable");
+        return NO;
+    }
+    const uint64_t forged = alias + 0x1000;
+    uint8_t copy[0x80] = {0};
+    if (!EPRead(kernel, realRO, copy, sizeof(copy))) {
+        TCTweakCoreWatcherLog(@"EPFORGE real proc_ro unreadable");
+        return NO;
+    }
+    uint64_t oldMask = 0;
+    memcpy(&oldMask, copy + 0x38, 8);
+    uint64_t zero = 0;
+    memcpy(copy + 0x38, &zero, 8);
+    BOOL wroteCopy = [kernel writeBuffer:forged input:copy
+                                    size:sizeof(copy)];
+    uint8_t verify[0x80] = {0};
+    BOOL verifyOK = wroteCopy &&
+        EPRead(kernel, forged, verify, sizeof(verify)) &&
+        memcmp(verify, copy, sizeof(copy)) == 0;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPFORGE alias=0x%llx forged=0x%llx oldMask=0x%llx wrote=%d verify=%d",
+        (unsigned long long)alias, (unsigned long long)forged,
+        (unsigned long long)oldMask, wroteCopy, verifyOK]);
+    if (!verifyOK) return NO;
+    BOOL wrotePtr = [kernel writeBuffer:sb.procAddress + 0x18
+                                   input:&forged size:8];
+    uint64_t back = 0;
+    BOOL backOK = EPRead(kernel, sb.procAddress + 0x18, &back, 8);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPFORGE p_proc_ro write wrote=%d back=0x%llx ok=%d",
+        wrotePtr, (unsigned long long)back, back == forged]);
+    if (wrotePtr && backOK && back == forged) {
+        gEPProcROForged = YES;
+        gEPSpringBoardProcAddr = sb.procAddress;
+        gEPSpringBoardRealRO = realRO;
+        return YES;
+    }
+    return NO;
+}
+
 /* Return the leaf/block PTE for a kernel VA (47-bit walk). Bit 7 is AP[2]:
  * 0 means EL1-writable, 1 means read-only. */
 static BOOL EPKernelLeafInfo(TCKernel *kernel, uint64_t kva,
@@ -1244,7 +1337,7 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
         EPDumpCredLabel(kernel, sbInfo.procAddress, "SpringBoard",
                         amfiSlot, sbSlot);
     }
-    EPTryPatchSpringBoardSyscallMask(kernel);
+    EPForgeSpringBoardProcRO(kernel);
     void *page = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANON, -1, 0);
     if (page == MAP_FAILED) {

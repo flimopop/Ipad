@@ -218,7 +218,11 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 selfProbeOK ? (selfProbeSummary ?: @"") :
                     (selfProbeError.localizedDescription ?: @"unknown")]);
         }
-        if (!selfProbeOK) {
+        if (!selfProbeOK && EPIsSpringBoardProcROForged()) {
+            TCTweakCoreWatcherLog(
+                @"EPFORGE active; skipping daemon tracer probes");
+        }
+        if (!selfProbeOK && !EPIsSpringBoardProcROForged()) {
             typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
             sandbox_check_fn sc = (sandbox_check_fn)dlsym(RTLD_DEFAULT,
                                                           "sandbox_check");
@@ -330,17 +334,21 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         if (!hooked) {
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"SpringBoard hook deferred: %@", hookError.localizedDescription]);
-        } else {
+        }
+        EPRestoreSpringBoardProcRO(k);
+        {
             TCProcessInfo *selfInfo = [TCProcess.shared
                 processForPID:getpid()];
             if (selfInfo.procAddress) {
                 uint32_t lf = [k read32OrZero:selfInfo.procAddress + 0x448];
                 uint32_t fixed = lf & ~(0x400u | 0x800u);
-                BOOL wrote = [k writeBuffer:selfInfo.procAddress + 0x448
-                                      input:&fixed size:4];
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"SpringBoard hook attached us; cleared self lflag 0x%x -> 0x%x wrote=%d",
-                    lf, fixed, wrote]);
+                if (fixed != lf) {
+                    BOOL wrote = [k writeBuffer:selfInfo.procAddress + 0x448
+                                          input:&fixed size:4];
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"Cleared self traced bits lflag 0x%x -> 0x%x wrote=%d",
+                        lf, fixed, wrote]);
+                }
             }
         }
         {
