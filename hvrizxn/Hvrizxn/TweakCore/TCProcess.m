@@ -75,6 +75,22 @@ static uint64_t TCProcNormalizeKernelPointer(uint64_t raw) {
     return masked;
 }
 
+/* Same normalization order as TCExecProbe: 42-bit, then 47-bit, then legacy
+ * top-byte-tag. proc_ro/cred pointers are PAC-signed in the kernel image. */
+static uint64_t TCProcNormalizePointer(uint64_t raw) {
+    if (!raw) return 0;
+    uint64_t c42 = raw & 0x3ffffffffffULL;
+    if (c42 & 0x20000000000ULL) c42 |= ~0x3ffffffffffULL;
+    if (c42 >= 0xffff800000000000ULL && c42 != ~0ULL) return c42;
+    uint64_t c47 = raw & 0x7fffffffffffULL;
+    if (c47 & 0x400000000000ULL) c47 |= ~0x7fffffffffffULL;
+    if (c47 >= 0xffff800000000000ULL && c47 != ~0ULL) return c47;
+    uint64_t v = raw & 0x00ffffffffffffffULL;
+    if (v & 0x0000800000000000ULL) v |= 0xff00000000000000ULL;
+    if (v >= 0xfffff00000000000ULL && v != ~0ULL) return v;
+    return c42;
+}
+
 /* Exact SMR pid hash used by proc_find on this kernel (siphash-match):
  * pid ^= pid >> 16; * 0x7feb352d; ^= >> 15; * 0x846ca68b; ^= >> 16. */
 static uint32_t TCProcPIDHash(uint32_t pid) {
@@ -119,6 +135,24 @@ static uint32_t TCProcPIDHash(uint32_t pid) {
     return [NSString stringWithUTF8String:name] ?: @"";
 }
 
+/* Read the real uid from the kernel cred instead of proc_pidinfo (the app
+ * sandbox denies process-info-pidinfo for other processes). */
+- (uid_t)kernelRuidForProc:(uint64_t)proc {
+    TCKernel *kernel = TCKernel.shared;
+    uint64_t procRO = 0, cred = 0;
+    if (!proc || !kernel.ready) return (uid_t)-1;
+    if (!TCProcRead(kernel, proc + 0x18, &procRO, 8)) return (uid_t)-1;
+    procRO = TCProcNormalizePointer(procRO);
+    if (procRO < 0xffff800000000000ULL || procRO == ~0ULL)
+        return (uid_t)-1;
+    if (!TCProcRead(kernel, procRO + 0x30, &cred, 8)) return (uid_t)-1;
+    cred = TCProcNormalizePointer(cred);
+    if (cred < 0xffff800000000000ULL || cred == ~0ULL) return (uid_t)-1;
+    uint32_t ruid = 0;
+    if (!TCProcRead(kernel, cred + 0x1c, &ruid, 4)) return (uid_t)-1;
+    return (uid_t)ruid;
+}
+
 - (uid_t)uidForPID:(pid_t)pid {
     TCProcBSDInfo info = {0};
     int copied = proc_pidinfo(pid, TCProcPIDTBSDINFO, 0, &info,
@@ -156,7 +190,8 @@ static uint32_t TCProcPIDHash(uint32_t pid) {
             info.procAddress = proc;
             info.taskAddress = proc + o->proc_task;
             info.name = [self nameAtProc:proc];
-            info.uid = [self uidForPID:(pid_t)pid];
+            uid_t kruid = [self kernelRuidForProc:proc];
+            info.uid = (kruid != (uid_t)-1) ? kruid : [self uidForPID:(pid_t)pid];
             BOOL allowed = [self isAllowedTarget:info];
             if ([info.name isEqualToString:@"SpringBoard"]) {
                 TCTweakCoreWatcherLog([NSString stringWithFormat:
@@ -190,7 +225,8 @@ static uint32_t TCProcPIDHash(uint32_t pid) {
     info.procAddress = proc;
     info.taskAddress = proc + o->proc_task;
     info.name = [self nameAtProc:proc];
-    info.uid = [self uidForPID:pid];
+    uid_t kruid = [self kernelRuidForProc:proc];
+    info.uid = (kruid != (uid_t)-1) ? kruid : [self uidForPID:pid];
     return info;
 }
 

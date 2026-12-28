@@ -9,6 +9,7 @@
 #import <netinet/in.h>
 #import <sys/socket.h>
 #import <sys/time.h>
+#import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <signal.h>
 #import <unistd.h>
@@ -218,9 +219,48 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                     (selfProbeError.localizedDescription ?: @"unknown")]);
         }
         if (!selfProbeOK) {
-            NSArray<NSString *> *tracers = @[@"adid",
-                @"fairplayd.A2", @"MobileBackupCacheDeleteService"];
-            for (NSString *tracerName in tracers) {
+            typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
+            sandbox_check_fn sc = (sandbox_check_fn)dlsym(RTLD_DEFAULT,
+                                                          "sandbox_check");
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCSANDBOXCHECK available=%d self=%d springboard37=%d",
+                sc != NULL,
+                sc ? sc(getpid(), "system-debug", 0) : -99,
+                sc ? sc(37, "system-debug", 0) : -99]);
+            NSMutableArray<NSString *> *tracerNames = [NSMutableArray array];
+            for (NSString *n in @[@"adid", @"fairplayd.A2",
+                    @"MobileBackupCacheDeleteService"]) {
+                if (![tracerNames containsObject:n]) [tracerNames addObject:n];
+            }
+            if (sc) {
+                NSArray<TCProcessInfo *> *mobiles =
+                    [TCProcess.shared mobileProcesses];
+                NSUInteger allowedCount = 0;
+                for (TCProcessInfo *pi in mobiles) {
+                    if (pi.pid == getpid() || !pi.name.length) continue;
+                    if ([pi.name isEqualToString:@"SpringBoard"] ||
+                        [pi.name isEqualToString:@"Hvrizxn"]) continue;
+                    int sd = sc(pi.pid, "system-debug", 0);
+                    if (sd == 0) {
+                        allowedCount++;
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"TCSANDBOXCHECK %@ pid=%d uid=%u allows system-debug",
+                            pi.name, pi.pid, (unsigned)pi.uid]);
+                        if (![tracerNames containsObject:pi.name] &&
+                            tracerNames.count < 12) {
+                            [tracerNames addObject:pi.name];
+                        }
+                    }
+                }
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"TCSANDBOXCHECK scan uid501=%lu allows=%lu candidates=%lu",
+                    (unsigned long)mobiles.count, (unsigned long)allowedCount,
+                    (unsigned long)tracerNames.count]);
+            }
+            NSUInteger attempts = 0;
+            for (NSString *tracerName in tracerNames) {
+                if (attempts >= 6) break;
+                attempts++;
                 NSError *tracerError = nil;
                 BOOL ok = [TCInjector.shared
                     runPtraceProbeFromTracerNamed:tracerName
