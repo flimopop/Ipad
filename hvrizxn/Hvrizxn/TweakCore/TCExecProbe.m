@@ -292,6 +292,17 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
     return YES;
 }
 
+/* Disposable get-task-allow child of the watcher process. SpringBoard can
+ * PT_ATTACHEXC it; the attach path then runs cs_allow_invalid() on the tracer
+ * (SpringBoard) too. The child only calls pause(), which is safe after fork. */
+static pid_t EPDummyTracee(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (;;) pause();
+    }
+    return pid;
+}
+
 BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
                        NSError **error) {
     TCKernel *kernel = TCKernel.shared;
@@ -341,19 +352,31 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
         @"TCVMPROBE REMOTE found entry=0x%llx scanned=%u %@",
         (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
 
-    /* Walk the target through the same path a debugger uses:
-     * PT_TRACE_ME -> cs_allow_invalid() -> csm_allow_invalid_code(pmap) ->
-     * TXM AllowInvalidCode. If TXM grants it, vm_map_protect(RX) can register
-     * the page as a debug region by itself. */
-    uint64_t ptraceArgs[8] = {0 /* PT_TRACE_ME */, 0, 0, 0, 0, 0, 0, 0};
-    uint64_t ptraceRet = 0;
-    NSError *ptraceError = nil;
-    BOOL ptraceOK = krw_duo_general_call_name("ptrace", ptraceArgs,
-                                              &ptraceRet, &ptraceError);
-    TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"TCVMPROBE REMOTE ptrace(PT_TRACE_ME) ok=%d ret=0x%llx err=%@",
-        ptraceOK, (unsigned long long)ptraceRet,
-        ptraceError.localizedDescription ?: @"none"]);
+    /* Walk SpringBoard through the path a debugger uses. PT_TRACE_ME failed
+     * (-1): its parent launchd is not allowed to trace it. Instead fork a
+     * disposable get-task-allow child of ours and have SpringBoard
+     * PT_ATTACHEXC it. The attach path calls cs_allow_invalid() on both the
+     * tracee and the tracer (SpringBoard): cs_allow_invalid ->
+     * csm_allow_invalid_code(pmap) -> TXM AllowInvalidCode. If TXM grants it,
+     * vm_map_protect(RX) can register the page as a debug region by itself. */
+    pid_t traceePid = EPDummyTracee();
+    int traceeErrno = errno;
+    if (traceePid > 0) {
+        /* PT_ATTACHEXC = 14 (plain PT_ATTACH is ENOTSUP on iOS). */
+        uint64_t ptraceArgs[8] = {14, (uint64_t)traceePid, 0, 0,
+            0, 0, 0, 0};
+        uint64_t ptraceRet = ~0ULL;
+        NSError *ptraceError = nil;
+        BOOL ptraceOK = krw_duo_general_call_name("ptrace", ptraceArgs,
+                                                  &ptraceRet, &ptraceError);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE REMOTE ptrace(PT_ATTACHEXC, child=%d) ok=%d ret=0x%llx err=%@",
+            traceePid, ptraceOK, (unsigned long long)ptraceRet,
+            ptraceError.localizedDescription ?: @"none"]);
+    } else {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE REMOTE fork failed errno=%d", traceeErrno]);
+    }
 
     /* Fault the page in as a plain anonymous RW page first. */
     callError = nil;
