@@ -39,6 +39,7 @@ extern int ptrace(int request, int pid, void *addr, int data);
  * debug-region association call. The page can then be made RX and executed.
  */
 enum {
+    EPEntryPrevOffset = 0x00,
     EPEntryNextOffset = 0x08,
     EPEntryStartOffset = 0x10,
     EPEntryEndOffset = 0x18,
@@ -129,6 +130,15 @@ static uint64_t EPMapForTask(TCKernel *kernel, uint64_t task) {
     return EPIsKernelPointer(map) ? map : 0;
 }
 
+static BOOL EPEntryFlags(TCKernel *kernel, uint64_t entry, uint32_t *flagsOut) {
+    uint64_t flagsWord = 0;
+    if (!EPRead(kernel, entry + EPEntryFlagsOffset, &flagsWord,
+                sizeof(flagsWord)))
+        return NO;
+    if (flagsOut) *flagsOut = (uint32_t)(flagsWord & 0xffffffffULL);
+    return YES;
+}
+
 static BOOL EPFindEntry(TCKernel *kernel, uint64_t map, uint64_t va,
                         uint64_t *entryOut, uint32_t *flagsOut,
                         uint32_t *scannedOut) {
@@ -136,29 +146,55 @@ static BOOL EPFindEntry(TCKernel *kernel, uint64_t map, uint64_t va,
     (void)EPRead(kernel, map + 0x00, &starts[0], sizeof(starts[0]));
     (void)EPRead(kernel, map + 0x08, &starts[1], sizeof(starts[1]));
     uint32_t scanned = 0;
-    for (int s = 0; s < 2; ++s) {
-        uint64_t entry = EPNormalizePointer(starts[s]);
-        for (uint32_t i = 0; i < 20000 && EPIsKernelPointer(entry); ++i) {
-            uint8_t raw[EPEntryScanBytes];
+    /* Fresh mmaps usually sit near the top of the chain: walk back from the
+     * tail first (entry +0x00 is the prev link) to keep socket-carrier reads
+     * short. Only read the link/range words (0x20 bytes) while scanning. */
+    uint64_t last = EPNormalizePointer(starts[1]);
+    if (EPIsKernelPointer(last) && last != map && (last & 0xf) == 0) {
+        uint64_t entry = last;
+        for (uint32_t i = 0; i < 512 && EPIsKernelPointer(entry); ++i) {
+            uint8_t raw[0x20];
             if (!EPRead(kernel, entry, raw, sizeof(raw))) break;
-            uint64_t nextRaw = 0, start = 0, end = 0;
-            uint32_t flags = 0;
-            memcpy(&nextRaw, raw + EPEntryNextOffset, sizeof(nextRaw));
+            uint64_t prevRaw = 0, start = 0, end = 0;
+            memcpy(&prevRaw, raw + EPEntryPrevOffset, sizeof(prevRaw));
             memcpy(&start, raw + EPEntryStartOffset, sizeof(start));
             memcpy(&end, raw + EPEntryEndOffset, sizeof(end));
-            memcpy(&flags, raw + EPEntryFlagsOffset, sizeof(flags));
             scanned++;
             if (start < end && va >= start && va < end) {
+                if (flagsOut) (void)EPEntryFlags(kernel, entry, flagsOut);
                 if (entryOut) *entryOut = entry;
-                if (flagsOut) *flagsOut = flags;
                 if (scannedOut) *scannedOut = scanned;
                 return YES;
             }
-            uint64_t next = EPNormalizePointer(nextRaw);
-            if (!EPIsKernelPointer(next) || next == entry || next == map)
+            if (start >= end || end > 0x100000000000ULL) break;
+            uint64_t prev = EPNormalizePointer(prevRaw);
+            if (!EPIsKernelPointer(prev) || prev == entry || prev == map ||
+                (prev & 0xf) != 0)
                 break;
-            entry = next;
+            entry = prev;
         }
+    }
+    /* Forward pass from the head. */
+    uint64_t entry = EPNormalizePointer(starts[0]);
+    for (uint32_t i = 0; i < 20000 && EPIsKernelPointer(entry); ++i) {
+        uint8_t raw[0x20];
+        if (!EPRead(kernel, entry, raw, sizeof(raw))) break;
+        uint64_t nextRaw = 0, start = 0, end = 0;
+        memcpy(&nextRaw, raw + EPEntryNextOffset, sizeof(nextRaw));
+        memcpy(&start, raw + EPEntryStartOffset, sizeof(start));
+        memcpy(&end, raw + EPEntryEndOffset, sizeof(end));
+        scanned++;
+        if (start < end && va >= start && va < end) {
+            if (flagsOut) (void)EPEntryFlags(kernel, entry, flagsOut);
+            if (entryOut) *entryOut = entry;
+            if (scannedOut) *scannedOut = scanned;
+            return YES;
+        }
+        uint64_t next = EPNormalizePointer(nextRaw);
+        if (!EPIsKernelPointer(next) || next == entry || next == map ||
+            (next & 0xf) != 0)
+            break;
+        entry = next;
     }
     if (scannedOut) *scannedOut = scanned;
     return NO;
@@ -426,18 +462,6 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
         return NO;
     }
 
-    uint64_t entry = 0;
-    uint32_t flags = 0, scanned = 0;
-    if (!EPFindEntry(kernel, map, va, &entry, &flags, &scanned)) {
-        if (error) *error = EPError(24, [NSString stringWithFormat:
-            @"target vm_map entry not found va=0x%llx scanned=%u",
-            (unsigned long long)va, scanned]);
-        return NO;
-    }
-    TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"TCVMPROBE REMOTE found entry=0x%llx scanned=%u %@",
-        (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
-
     /* Resolve the target pmap's TXM address space (pmap->txm_addr_space at
      * +0x88). The stored pointer is PAC-signed; valid kernel VAs are 47-bit
      * sign-extended (bits 46:0), which covers the 0xfffffd... TXM region. */
@@ -551,13 +575,28 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"TCVMPROBE REMOTE mach_vm_protect ok=%d kr=0x%x",
         haveMachResult, (unsigned)kr]);
+
+    uint64_t entry = 0;
+    uint32_t flags = 0, scanned = 0;
+    BOOL entryFound = EPFindEntry(kernel, map, va, &entry, &flags, &scanned);
+    if (entryFound) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE REMOTE found entry=0x%llx scanned=%u %@",
+            (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
+    } else {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE REMOTE entry lookup failed va=0x%llx scanned=%u",
+            (unsigned long long)va, scanned]);
+    }
     uint64_t postWord = 0;
-    if (EPRead(kernel, entry + EPEntryFlagsOffset, &postWord,
-               sizeof(postWord))) {
+    if (entryFound && EPRead(kernel, entry + EPEntryFlagsOffset, &postWord,
+                             sizeof(postWord))) {
         TCTweakCoreWatcherLog([NSString stringWithFormat:
             @"TCVMPROBE REMOTE post-protect entry=0x%llx %@",
             (unsigned long long)entry,
             EPDescribeFlags((uint32_t)(postWord & 0xffffffffULL))]);
+    } else {
+        postWord = (uint64_t)flags;
     }
     uint32_t postFlags = (uint32_t)(postWord & 0xffffffffULL);
     BOOL associated = (postFlags & EPFlagCSMAssociated) &&
