@@ -215,6 +215,10 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 @"TCVMPROBE SELF %@: %@", selfProbeOK ? @"PASS" : @"FAIL",
                 selfProbeOK ? (selfProbeSummary ?: @"") :
                     (selfProbeError.localizedDescription ?: @"unknown")]);
+            if (!selfProbeOK) {
+                return [NSString stringWithFormat:@"ERR self probe: %@",
+                    selfProbeError.localizedDescription ?: @"unknown"];
+            }
         }
         NSError *hookError = nil;
         BOOL hooked = NO;
