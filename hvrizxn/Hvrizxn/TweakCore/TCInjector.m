@@ -200,6 +200,9 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
             (vmProbeError.localizedDescription ?: @"unknown")]);
 
     BOOL ok = NO;
+    /* If the exec probe failed, the target is being torn down by the
+     * code-signing violation; do not issue more remote calls against it. */
+    if (vmProbeOK) {
     size_t length = strlen(path.UTF8String) + 1;
     uint64_t mallocArgs[8] = {length, 0, 0, 0, 0, 0, 0, 0};
     uint64_t remoteString = 0;
@@ -255,6 +258,7 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
                     operationError = TCInjectError(6, detail);
             }
         }
+    }
     }
 
     krw_duo_general_session_stop();

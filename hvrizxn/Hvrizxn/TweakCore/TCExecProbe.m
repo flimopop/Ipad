@@ -28,6 +28,7 @@ extern int mach_vm_protect(uint32_t target_task, uint64_t address,
  *          bits  4..6  protection
  *          bits  8..11 max_protection
  *          bit  19     0x00080000 csm_associated
+ *          bit  21     0x00200000 vme_resilient_codesign (fault cs_bypass)
  *          bit  23     0x00800000 vme_xnu_user_debug
  *   vm_map header: +0x00 links.next (first entry), +0x28 nentries
  *
@@ -47,6 +48,7 @@ enum {
     EPFlagMaxProtShift = 8,
     EPFlagMaxProtMask = 0xf00,
     EPFlagCSMAssociated = 0x00080000,
+    EPFlagResilientCodesign = 0x00200000,
     EPFlagXNUUserDebug = 0x00800000,
     EPTaskMapOffset = 0x28,
     EPProcROOffset = 0x18,
@@ -166,6 +168,7 @@ static BOOL EPPatchEntryFlags(TCKernel *kernel, uint64_t entry,
     newFlags = (newFlags & ~(uint32_t)EPFlagMaxProtMask) |
         (7u << EPFlagMaxProtShift);          /* max_prot = R|W|X */
     newFlags |= EPFlagCSMAssociated;          /* skip TXM in vm_map_protect */
+    newFlags |= EPFlagResilientCodesign;      /* fault_info.cs_bypass = true */
     newFlags |= EPFlagXNUUserDebug;           /* XNU_USER_DEBUG frame type */
     uint64_t newWord = (oldWord & 0xffffffff00000000ULL) |
         (uint64_t)newFlags;
@@ -188,11 +191,12 @@ static BOOL EPPatchEntryFlags(TCKernel *kernel, uint64_t entry,
 
 static NSString *EPDescribeFlags(uint32_t flags) {
     return [NSString stringWithFormat:
-        @"flags=0x%08x prot=%u maxprot=%u csm=%u debug=%u",
+        @"flags=0x%08x prot=%u maxprot=%u csm=%u rcs=%u debug=%u",
         flags,
         (unsigned)((flags & EPFlagProtMask) >> EPFlagProtShift),
         (unsigned)((flags & EPFlagMaxProtMask) >> EPFlagMaxProtShift),
         (unsigned)((flags & EPFlagCSMAssociated) != 0),
+        (unsigned)((flags & EPFlagResilientCodesign) != 0),
         (unsigned)((flags & EPFlagXNUUserDebug) != 0)];
 }
 
@@ -351,6 +355,27 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"TCVMPROBE REMOTE found entry=0x%llx scanned=%u %@",
         (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
+
+    /* Read-only diagnostic: pmap->txm_addr_space (pmap+0x88) and the
+     * allowsInvalidCode byte (txm_addr_space+0x30). */
+    {
+        uint64_t pmapRaw = 0, txmRaw = 0, txmWord = 0;
+        uint64_t pmap = 0, txm = 0;
+        if (EPRead(kernel, map + 0x58, &pmapRaw, sizeof(pmapRaw))) {
+            pmap = EPNormalizePointer(pmapRaw);
+        }
+        if (pmap && EPRead(kernel, pmap + 0x88, &txmRaw, sizeof(txmRaw))) {
+            txm = EPNormalizePointer(txmRaw);
+        }
+        if (txm) {
+            (void)EPRead(kernel, txm + 0x30, &txmWord, sizeof(txmWord));
+        }
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE REMOTE txm pmap=0x%llx txm=0x%llx word30=0x%llx allows=%u",
+            (unsigned long long)pmap, (unsigned long long)txm,
+            (unsigned long long)txmWord,
+            (unsigned)(txmWord & 1ULL)]);
+    }
 
     /* Walk SpringBoard through the path a debugger uses. PT_TRACE_ME failed
      * (-1): its parent launchd is not allowed to trace it. Instead fork a
