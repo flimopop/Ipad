@@ -6,14 +6,30 @@
 
 #import <dlfcn.h>
 #import <errno.h>
+#import <limits.h>
+#import <mach-o/dyld.h>
 #import <mach/mach.h>
 #import <poll.h>
 #import <signal.h>
+#import <spawn.h>
 #import <string.h>
 #import <sys/wait.h>
 #import <sys/mman.h>
 #import <sys/sysctl.h>
 #import <unistd.h>
+
+/* When posix_spawn re-runs our own dev-signed executable with this argument,
+ * park before UIKit/SwiftUI starts so it can serve as a ptrace target. */
+__attribute__((constructor))
+static void TCDummyChildTrap(void) {
+    @autoreleasepool {
+        for (NSString *arg in NSProcessInfo.processInfo.arguments) {
+            if ([arg isEqualToString:@"--tc-dummy-child"]) {
+                for (;;) sleep(1000);
+            }
+        }
+    }
+}
 
 /* mach_vm_protect is a Mach trap stub exported by libsystem_kernel; the
  * SDK's mach/mach_vm.h is marked unsupported on iOS, so declare the ABI. */
@@ -386,6 +402,169 @@ static BOOL EPMsgbufReadRing(TCKernel *kernel, const EPMsgbuf *s,
     return YES;
 }
 
+/* Log whatever the kernel appended to msgbuf since the pre snapshot. */
+static void EPLogMsgbufDelta(TCKernel *kernel, EPMsgbuf pre, NSString *tag) {
+    EPMsgbuf post = EPMsgbufSnapshot(kernel);
+    uint32_t delta = 0;
+    if (pre.ok && post.ok && pre.size == post.size && pre.size > 0) {
+        delta = (post.bufx + post.size - pre.bufx) % post.size;
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPATTACH %@ msgbuf preOk=%d x=%u postOk=%d x=%u size=%u delta=%u",
+        tag, pre.ok, pre.bufx, post.ok, post.bufx, post.size, delta]);
+    if (delta == 0 || delta > post.size) return;
+    uint32_t want = delta > 8192 ? 8192 : delta;
+    uint32_t start = (post.bufx + post.size - want) % post.size;
+    uint8_t *chunk = (uint8_t *)malloc(want);
+    if (!chunk) return;
+    if (EPMsgbufReadRing(kernel, &post, start, want, chunk)) {
+        BOOL sawAMFI = EPMemContains(chunk, want, "AMFI:");
+        BOOL sawTFP = EPMemContains(chunk, want, "task_for_pid");
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPATTACH %@ delta start=%u want=%u sawAMFI=%d sawTFP=%d",
+            tag, start, want, sawAMFI, sawTFP]);
+        NSMutableString *text = [NSMutableString string];
+        for (uint32_t k = 0; k < want; ++k) {
+            unsigned char c = chunk[k];
+            if (c == '\n') c = '|';
+            else if (c == '\r' || c == '\t') c = ' ';
+            if (c >= 32 && c < 127) [text appendFormat:@"%c", c];
+            else [text appendString:@"."];
+        }
+        for (NSUInteger pos = 0; pos < text.length; pos += 700) {
+            NSUInteger len = MIN((NSUInteger)700, text.length - pos);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPATTACH %@ text[%lu+%lu]: %@", tag,
+                (unsigned long)pos, (unsigned long)len,
+                [text substringWithRange:NSMakeRange(pos, len)]]);
+        }
+    } else {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPATTACH %@ delta read failed", tag]);
+    }
+    free(chunk);
+}
+
+/* Try ptrace(PT_ATTACHEXC) directly from Hvrizxn (tracing cred = our own app
+ * container) against a freshly posix_spawn'd copy of our dev-signed binary
+ * (same uid, get-task-allow inherited from our signature). Success calls
+ * cs_allow_invalid() on both child and us, setting our TXM allowsInvalidCode. */
+static BOOL EPDirectAttachProbe(TCKernel *kernel, TCProcessInfo *selfInfo) {
+    char exe[PATH_MAX] = {0};
+    uint32_t exeSize = sizeof(exe);
+    int pathRet = _NSGetExecutablePath(exe, &exeSize);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPATTACH exe ret=%d path=%s", pathRet, exe]);
+
+    errno = 0;
+    pid_t fk = fork();
+    int fkErr = errno;
+    if (fk == 0) _exit(0);
+    if (fk > 0) {
+        int st = 0;
+        waitpid(fk, &st, 0);
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPATTACH fork ret=%d errno=%d", (int)fk, fkErr]);
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, 0);
+    char *spawnArgs[3] = { exe, (char *)"--tc-dummy-child", NULL };
+    pid_t child = 0;
+    errno = 0;
+    int sr = posix_spawn(&child, exe, NULL, &attr, spawnArgs, environ);
+    int sErr = errno;
+    posix_spawnattr_destroy(&attr);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPATTACH spawn ret=%d errno=%d child=%d", sr, sErr,
+        (int)child]);
+
+    uint64_t txm = 0, allows = 0;
+    if (selfInfo.procAddress) {
+        BOOL fromRO = NO;
+        uint64_t task = EPTaskForProc(kernel, selfInfo.procAddress, &fromRO);
+        uint64_t map = task ? EPMapForTask(kernel, task) : 0;
+        uint64_t pmapRaw = 0, pmap = 0, txmRaw = 0;
+        if (map) (void)EPRead(kernel, map + 0x58, &pmapRaw, 8);
+        pmap = EPNormalizePointer(pmapRaw);
+        if (EPIsKernelPointer(pmap))
+            (void)EPRead(kernel, pmap + 0x88, &txmRaw, 8);
+        txm = EPNormalizePointer(txmRaw);
+        if (txm >= 0xffff800000000000ULL && txm != ~0ULL)
+            (void)EPRead(kernel, txm + 0x30, &allows, 8);
+    }
+    if (sr != 0 || child <= 0) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPATTACH spawn failed; self txm=0x%llx allows=0x%llx",
+            (unsigned long long)txm, (unsigned long long)allows]);
+        return (allows & 1) != 0;
+    }
+
+    usleep(400000);
+    TCProcessInfo *childInfo = [TCProcess.shared processForPID:child];
+    uint32_t cflag = 0, clflag = 0;
+    if (childInfo.procAddress) {
+        cflag = [kernel read32OrZero:childInfo.procAddress + 0x444];
+        clflag = [kernel read32OrZero:childInfo.procAddress + 0x448];
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPATTACH child proc=0x%llx alive=%d pflag=0x%x lflag=0x%x",
+        (unsigned long long)(childInfo.procAddress ?: 0),
+        childInfo != nil, cflag, clflag]);
+
+    EPMsgbuf pre = EPMsgbufSnapshot(kernel);
+    errno = 0;
+    int ar = ptrace(14 /* PT_ATTACHEXC */, child, NULL, 0);
+    int aErr = errno;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPATTACH ptrace(PT_ATTACHEXC, %d) ret=%d errno=%d",
+        (int)child, ar, aErr]);
+    EPLogMsgbufDelta(kernel, pre, @"self->child");
+
+    allows = 0;
+    if (txm >= 0xffff800000000000ULL && txm != ~0ULL)
+        (void)EPRead(kernel, txm + 0x30, &allows, 8);
+    if (gEPLFlagOffset && selfInfo.procAddress) {
+        uint32_t lf = [kernel read32OrZero:selfInfo.procAddress + 0x448];
+        uint32_t cf2 = childInfo.procAddress ?
+            [kernel read32OrZero:childInfo.procAddress + 0x448] : 0;
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPATTACH after attach self lflag=0x%x child lflag=0x%x self txm=0x%llx allows=0x%llx bit0=%llu",
+            lf, cf2, (unsigned long long)txm,
+            (unsigned long long)allows,
+            (unsigned long long)(allows & 1)]);
+    }
+    if (ar == 0) {
+        int detachRet = -1, detachErr = 0;
+        for (int i = 0; i < 20; ++i) {
+            errno = 0;
+            detachRet = ptrace(11 /* PT_DETACH */, child, (void *)1, 0);
+            detachErr = errno;
+            if (detachRet == 0) {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPATTACH detach ok attempt=%d", i]);
+                break;
+            }
+            usleep(50000);
+        }
+        if (detachRet != 0) {
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPATTACH detach failed ret=%d errno=%d", detachRet,
+                detachErr]);
+        }
+    }
+    errno = 0;
+    int kr = kill(child, SIGKILL);
+    int kErr = errno;
+    int st = 0;
+    waitpid(child, &st, 0);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPATTACH child cleanup kill=%d errno=%d status=0x%x",
+        kr, kErr, st]);
+    return (allows & 1) != 0;
+}
+
 /* Discover p_lflag by calling ptrace(PT_DENY_ATTACH), which sets exactly
  * P_LNOATTACH (0x1000) in p_lflag on this release kernel, then clear that bit
  * back and set P_LPPWAIT (0x2000). While P_LPPWAIT is set, issignal_locked()
@@ -643,14 +822,24 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
         (unsigned long long)allowsWord,
         (unsigned long long)(allowsWord & 1)]);
     if ((allowsWord & 1) == 0) {
-        /* PT_TRACE_ME here would use launchd as tracing cred; the platform
-         * sandbox profile denies system-debug for initproc. The remote probe
-         * will instead have SpringBoard (protobox SpringBoard allows
-         * system-debug) call ptrace(PT_ATTACHEXC, our pid); P_LPPWAIT above
-         * keeps the resulting SIGSTOP from stopping us. */
-        TCTweakCoreWatcherLog(@"TCVMPROBE SELF deferred: TXM allowsInvalidCode=0, P_LPPWAIT armed for remote attach");
-        if (error) *error = EPError(11, @"self TXM allowsInvalidCode not set; deferred to remote attach");
-        return NO;
+        TCTweakCoreWatcherLog(@"TCVMPROBE SELF deferred: TXM allowsInvalidCode=0, P_LPPWAIT armed; trying direct self ptrace");
+        /* SpringBoard's protobox denies syscall-unix 26 (ptrace), so the
+         * remote approach cannot reach ptrace. Try ptrace directly from our
+         * own app container against a fresh copy of our own executable: the
+         * tracer cred is ours, so Sandbox evaluates system-debug against our
+         * container profile. */
+        if (EPDirectAttachProbe(kernel, selfInfo)) {
+            (void)EPRead(kernel, txm + 0x30, &allowsWord,
+                         sizeof(allowsWord));
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE SELF after direct attach allows=0x%llx bit0=%llu",
+                (unsigned long long)allowsWord,
+                (unsigned long long)(allowsWord & 1)]);
+        }
+        if ((allowsWord & 1) == 0) {
+            if (error) *error = EPError(11, @"self TXM allowsInvalidCode not set");
+            return NO;
+        }
     }
 
     memcpy(page, kEPPayload, sizeof(kEPPayload));
