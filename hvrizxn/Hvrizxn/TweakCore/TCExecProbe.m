@@ -969,6 +969,101 @@ static BOOL EPTryPatchSandboxSyscallHook(TCKernel *kernel) {
     return ok && backVA == 0;
 }
 
+/* Return the leaf/block PTE for a kernel VA (47-bit walk). Bit 7 is AP[2]:
+ * 0 means EL1-writable, 1 means read-only. */
+static BOOL EPKernelLeafInfo(TCKernel *kernel, uint64_t kva,
+                             uint64_t *pteOut) {
+    uint64_t rootVA = 0, rootPA = 0;
+    if (!EPRead(kernel, EP_CPU_TTE_STATIC + kernel.kernelSlide, &rootVA, 8) ||
+        !EPRead(kernel, EP_CPU_TTEP_STATIC + kernel.kernelSlide, &rootPA, 8)) {
+        return NO;
+    }
+    rootVA = EPNormalizePointer(rootVA);
+    if (!EPIsKernelPointer(rootVA) || !rootPA || (rootPA & 0x3fff) ||
+        ((rootVA & 0x3fff) != (rootPA & 0x3fff))) return NO;
+    uint64_t tableVA = rootVA;
+    for (int level = 0; level < 3; ++level) {
+        uint64_t index = (kva >> (36 - level * 11)) & 0x7ffULL;
+        uint64_t entry = 0;
+        if (!EPRead(kernel, tableVA + index * 8, &entry, 8)) return NO;
+        uint64_t kind = entry & 3;
+        if (kind == 1 || (kind == 3 && level == 2)) {
+            if (pteOut) *pteOut = entry;
+            return YES;
+        }
+        if (kind != 3) return NO;
+        uint64_t alias = EPApertureAlias(kernel, entry & EP_PTE_PAGE_MASK);
+        if (!alias) return NO;
+        tableVA = alias;
+    }
+    return NO;
+}
+
+/* Dump proc_ro fields and inspect the per-process syscall filter mask.
+ * systemcalls.c skips mac_proc_check_syscall_unix() for syscalls whose bit is
+ * set in proc_ro->syscall_filter_mask (or when the mask pointer is NULL).
+ * For SpringBoard, setting bit SYS_ptrace(26) lets its Duo session issue
+ * ptrace without tripping the protobox syscall-unix allowlist. */
+static void EPInspectProcROAndMask(TCKernel *kernel, uint64_t proc,
+                                   const char *who, BOOL tryPatch) {
+    uint64_t procRO = 0;
+    if (!proc || !EPRead(kernel, proc + 0x18, &procRO, 8)) return;
+    procRO = EPNormalizePointer(procRO);
+    if (!EPIsKernelPointer(procRO)) return;
+    uint64_t q[8] = {0};
+    if (!EPRead(kernel, procRO + 0x20, q, sizeof(q))) return;
+    NSMutableString *qs = [NSMutableString string];
+    for (int i = 0; i < 8; ++i) {
+        [qs appendFormat:@"0x%02x=0x%llx ", 0x20 + i * 8,
+            (unsigned long long)q[i]];
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPMASK %s procRO=0x%llx %@", who,
+        (unsigned long long)procRO, qs]);
+    uint64_t rawMask = q[3]; /* +0x38 */
+    uint64_t mask = EPNormalizePointer(rawMask);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPMASK %s maskRaw=0x%llx norm=0x%llx", who,
+        (unsigned long long)rawMask, (unsigned long long)mask]);
+    if (!EPIsKernelPointer(mask)) return;
+    uint8_t bytes[80] = {0};
+    if (!EPRead(kernel, mask, bytes, sizeof(bytes))) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPMASK %s mask unreadable", who]);
+        return;
+    }
+    unsigned bits = 0;
+    NSMutableString *hb = [NSMutableString string];
+    for (int i = 0; i < 80; ++i) {
+        bits += __builtin_popcount(bytes[i]);
+        if (i < 24) [hb appendFormat:@"%02x", bytes[i]];
+    }
+    uint64_t pte = 0;
+    BOOL pteOK = EPKernelLeafInfo(kernel, mask, &pte);
+    BOOL writable = pteOK && ((pte >> 7) & 1) == 0;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPMASK %s head=%@ bits=%u bit26=%u pte=0x%llx pteOK=%d writable=%d",
+        who, hb, bits, (bytes[3] >> 2) & 1,
+        (unsigned long long)pte, pteOK, writable]);
+    if (tryPatch && pteOK && writable && bits >= 8 && bits <= 620 &&
+        (bytes[3] & 0x04) == 0) {
+        uint8_t value = bytes[3] | 0x04;
+        BOOL wrote = [kernel writeBuffer:mask + 3 input:&value size:1];
+        uint8_t back = 0;
+        BOOL backOK = EPRead(kernel, mask + 3, &back, 1);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPMASK %s patched bit26 wrote=%d backOK=%d byte=0x%02x bit26=%u",
+            who, wrote, backOK, back, (back >> 2) & 1]);
+    }
+}
+
+static void EPTryPatchSpringBoardSyscallMask(TCKernel *kernel) {
+    TCProcessInfo *selfInfo = [TCProcess.shared processForPID:getpid()];
+    TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
+    EPInspectProcROAndMask(kernel, selfInfo.procAddress, "self", NO);
+    EPInspectProcROAndMask(kernel, sb.procAddress, "SpringBoard", YES);
+}
+
 BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
     TCKernel *kernel = TCKernel.shared;
     if (!kernel.ready) {
@@ -1090,7 +1185,7 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
         EPDumpCredLabel(kernel, sbInfo.procAddress, "SpringBoard",
                         amfiSlot, sbSlot);
     }
-    EPTryPatchSandboxSyscallHook(kernel);
+    EPTryPatchSpringBoardSyscallMask(kernel);
     void *page = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANON, -1, 0);
     if (page == MAP_FAILED) {
