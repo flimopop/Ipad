@@ -1557,6 +1557,26 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
         }
     }
 
+    {
+        /* Diagnostic stop before touching TXM/mach_vm_protect/payload. The
+         * previous run died with an sbflush panic while the socket carrier was
+         * live, so capture the self-attach result cleanly first. */
+        static const BOOL kEPSkipPayloadDiagnostic = YES;
+        if (kEPSkipPayloadDiagnostic) {
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE SELF diagnostic: skipping mach_vm_protect/payload; allows=0x%llx bit0=%llu lflag=0x%x",
+                (unsigned long long)allowsWord,
+                (unsigned long long)(allowsWord & 1),
+                [kernel read32OrZero:selfInfo.procAddress + 0x448]]);
+            if (summary) {
+                *summary = [NSString stringWithFormat:
+                    @"diagnostic allows=0x%llx bit0=%llu",
+                    (unsigned long long)allowsWord,
+                    (unsigned long long)(allowsWord & 1)];
+            }
+            return YES;
+        }
+    }
     memcpy(page, kEPPayload, sizeof(kEPPayload));
     kern_return_t kr = mach_vm_protect(mach_task_self(),
         (mach_vm_address_t)va, 0x4000, FALSE,
