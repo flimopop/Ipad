@@ -27,6 +27,7 @@ struct HvrizxnApp: App {
 
 struct RootView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -39,5 +40,15 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.35), value: model.phase == .exploit)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                // Tear down the socket carrier before iOS suspends/terminates
+                // the app: closing fds with the patched sockbuf still linked to
+                // our page panics sbflush() in the kernel.
+                if TCKernel.shared().isReady {
+                    TCKernel.shared().stop()
+                }
+            }
+        }
     }
 }

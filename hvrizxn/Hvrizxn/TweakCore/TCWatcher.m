@@ -228,8 +228,8 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 sc ? sc(getpid(), "system-debug", 0) : -99,
                 sc ? sc(37, "system-debug", 0) : -99]);
             NSMutableArray<NSString *> *tracerNames = [NSMutableArray array];
-            for (NSString *n in @[@"fairplayd.A2", @"adid",
-                    @"MobileBackupCacheDeleteService"]) {
+            for (NSString *n in @[@"siriappintentsd", @"fairplayd.A2",
+                    @"adid", @"MobileBackupCacheDeleteService"]) {
                 if (![tracerNames containsObject:n]) [tracerNames addObject:n];
             }
             if (sc) {
