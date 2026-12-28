@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 
+@class TCKernel;
+
 NS_ASSUME_NONNULL_BEGIN
 
 /* Flip the current process's fresh anonymous mapping to an executable
@@ -15,5 +17,9 @@ FOUNDATION_EXPORT BOOL TCExecProbeRemote(uint64_t targetProcAddress,
                                          pid_t attachPid,
                                          NSString * _Nullable * _Nullable summary,
                                          NSError * _Nullable * _Nullable error);
+
+/* Scan uid-501 processes' proc_ro->syscall_filter_mask for SYS_ptrace (26)
+ * set and sandbox_check("system-debug") allowed; returns candidate names. */
+FOUNDATION_EXPORT NSArray<NSString *> *EPCollectMaskTracerCandidates(TCKernel *kernel);
 
 NS_ASSUME_NONNULL_END

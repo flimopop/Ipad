@@ -474,6 +474,21 @@ static BOOL EPDirectAttachProbe(TCKernel *kernel, TCProcessInfo *selfInfo) {
     }
 
     {
+        TCProcessInfo *fp = [TCProcess.shared processNamed:@"fairplayd.A2"];
+        if (fp) {
+            errno = 0;
+            int kr = kill(fp.pid, 0);
+            int ke = errno;
+            errno = 0;
+            int selfK = kill(getpid(), 0);
+            int selfE = errno;
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPATTACH kill probe fairplayd=%d errno=%d self=%d errno=%d",
+                kr, ke, selfK, selfE]);
+        }
+    }
+
+    {
         /* Try replacing our own sandbox with an allow-default profile via the
          * libsystem_sandbox API. If the kernel permits it, process-fork/exec
          * and system-debug become allowed for this app. */
@@ -1062,6 +1077,50 @@ static void EPTryPatchSpringBoardSyscallMask(TCKernel *kernel) {
     TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
     EPInspectProcROAndMask(kernel, selfInfo.procAddress, "self", NO);
     EPInspectProcROAndMask(kernel, sb.procAddress, "SpringBoard", YES);
+}
+
+NSArray<NSString *> *EPCollectMaskTracerCandidates(TCKernel *kernel) {
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
+    sandbox_check_fn sc = (sandbox_check_fn)dlsym(RTLD_DEFAULT,
+                                                  "sandbox_check");
+    NSArray<TCProcessInfo *> *mobiles =
+        [TCProcess.shared mobileProcesses];
+    unsigned withMask = 0, bit26Ones = 0, allowed = 0;
+    for (TCProcessInfo *pi in mobiles) {
+        if (!pi.procAddress || pi.pid == getpid()) continue;
+        if ([pi.name isEqualToString:@"SpringBoard"] ||
+            [pi.name isEqualToString:@"Hvrizxn"]) continue;
+        uint64_t procRO = 0;
+        if (!EPRead(kernel, pi.procAddress + 0x18, &procRO, 8)) continue;
+        procRO = EPNormalizePointer(procRO);
+        if (!EPIsKernelPointer(procRO)) continue;
+        uint64_t rawMask = 0;
+        if (!EPRead(kernel, procRO + 0x38, &rawMask, 8)) continue;
+        uint64_t mask = EPNormalizePointer(rawMask);
+        if (!EPIsKernelPointer(mask)) continue;
+        uint8_t b[8] = {0};
+        if (!EPRead(kernel, mask, b, sizeof(b))) continue;
+        withMask++;
+        if ((b[3] & 0x04) == 0) continue;
+        bit26Ones++;
+        int sd = sc ? sc(pi.pid, "system-debug", 0) : -99;
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPMASK SCAN cand=%@ pid=%d uid=%u bit26=1 sysdebug=%d",
+            pi.name, pi.pid, (unsigned)pi.uid, sd]);
+        if (sd == 0) {
+            allowed++;
+            if (![candidates containsObject:pi.name] &&
+                candidates.count < 12) {
+                [candidates addObject:pi.name];
+            }
+        }
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPMASK SCAN done mobile=%lu withMask=%u bit26=%u both=%u candidates=%lu",
+        (unsigned long)mobiles.count, withMask, bit26Ones, allowed,
+        (unsigned long)candidates.count]);
+    return candidates;
 }
 
 BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
