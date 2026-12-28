@@ -66,7 +66,7 @@ void TCTweakCoreWatcherLogDeferEndAndFlush(void) {
         if (fd >= 0) {
             (void)write(fd, gTCWatcherLogDeferData.bytes,
                         gTCWatcherLogDeferData.length);
-            (void)fsync(fd);
+            (void)fcntl(fd, F_FULLFSYNC);
             close(fd);
         }
         [gTCWatcherLogDeferData setLength:0];
@@ -90,7 +90,7 @@ void TCTweakCoreWatcherLog(NSString *line) {
                   O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         (void)write(fd, data.bytes, data.length);
-        (void)fsync(fd);
+        (void)fcntl(fd, F_FULLFSYNC);
         close(fd);
     }
     pthread_mutex_unlock(&gTCWatcherLogLock);
