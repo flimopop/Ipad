@@ -472,6 +472,33 @@ static BOOL EPDirectAttachProbe(TCKernel *kernel, TCProcessInfo *selfInfo) {
             sc != NULL, sd, sdErr, pe, peErr]);
     }
 
+    {
+        /* Try replacing our own sandbox with an allow-default profile via the
+         * libsystem_sandbox API. If the kernel permits it, process-fork/exec
+         * and system-debug become allowed for this app. */
+        typedef int (*sandbox_init_fn)(const char *, uint64_t, char **);
+        sandbox_init_fn si = (sandbox_init_fn)dlsym(RTLD_DEFAULT,
+                                                    "sandbox_init");
+        char *sbErr = NULL;
+        errno = 0;
+        int ir = si ? si("(version 1)(allow default)", 0, &sbErr) : -99;
+        int ierr = errno;
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPATTACH self sandbox_init fn=%d ret=%d errno=%d err=%s",
+            si != NULL, ir, ierr, sbErr ? sbErr : "none"]);
+        if (si) {
+            typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
+            sandbox_check_fn sc2 = (sandbox_check_fn)dlsym(RTLD_DEFAULT,
+                                                           "sandbox_check");
+            if (sc2) {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPATTACH self after sandbox_init system-debug=%d process-fork=%d",
+                    sc2(getpid(), "system-debug", 0),
+                    sc2(getpid(), "process-fork", 0)]);
+            }
+        }
+    }
+
     EPMsgbuf fkPre = EPMsgbufSnapshot(kernel);
     errno = 0;
     pid_t fk = fork();
@@ -1058,6 +1085,41 @@ static void EPNullAmfiPolicy(TCKernel *kernel) {
         (unsigned long long)verify]);
 }
 
+/* Try sandbox_init("(version 1)(allow default)") inside the Duo target
+ * (SpringBoard). Its protobox allowlist denies SYS_ptrace; replacing the
+ * sandbox with an allow-default profile (if the kernel permits it) lifts
+ * that filter so SpringBoard can call ptrace(PT_ATTACHEXC, us). */
+static void EPRemoteTrySandboxInit(uint64_t va) {
+    char prof[] = "(version 1)(allow default)";
+    NSError *err = nil;
+    if (!krw_duo_general_write(va + 0x800, prof, sizeof(prof), &err)) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPREMOTE sandbox_init profile write failed: %@",
+            err.localizedDescription ?: @"unknown"]);
+        return;
+    }
+    uint64_t zero = 0;
+    (void)krw_duo_general_write(va + 0x900, &zero, 8, &err);
+    uint64_t args[8] = { va + 0x800, 0, va + 0x900, 0, 0, 0, 0, 0 };
+    uint64_t ret = ~0ULL;
+    NSError *callErr = nil;
+    BOOL ok = krw_duo_general_call_name("sandbox_init", args, &ret,
+                                        &callErr);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPREMOTE sandbox_init ok=%d ret=0x%llx err=%@",
+        ok, (unsigned long long)ret,
+        callErr.localizedDescription ?: @"none"]);
+    uint64_t errPtr = 0;
+    if (krw_duo_general_read(va + 0x900, &errPtr, 8, &err) && errPtr) {
+        char msg[240] = {0};
+        if (krw_duo_general_read(errPtr, msg, sizeof(msg) - 1, &err) &&
+            msg[0]) {
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPREMOTE sandbox_init errbuf: %s", msg]);
+        }
+    }
+}
+
 BOOL TCExecProbeRemote(uint64_t targetProcAddress, pid_t attachPid,
                        NSString **summary, NSError **error) {
     TCKernel *kernel = TCKernel.shared;
@@ -1146,6 +1208,7 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, pid_t attachPid,
          * on us (TXM selector 0x29 -> allowsInvalidCode) and on SpringBoard.
          * P_LPPWAIT armed on our proc keeps the resulting SIGSTOP pending but
          * filtered in issignal_locked(). */
+        EPRemoteTrySandboxInit(va);
         TCProcessInfo *selfInfo = [TCProcess.shared processForPID:getpid()];
         BOOL lpOK = selfInfo.procAddress ?
             EPEnsureLPPWait(kernel, selfInfo.procAddress) : NO;
