@@ -206,15 +206,56 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         NSError *error = nil;
         if (![k start:&error]) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"exploit failed"];
+        BOOL selfProbeOK = NO;
         {
             NSString *selfProbeSummary = nil;
             NSError *selfProbeError = nil;
-            BOOL selfProbeOK = TCExecProbeSelfTest(&selfProbeSummary,
-                                                   &selfProbeError);
+            selfProbeOK = TCExecProbeSelfTest(&selfProbeSummary,
+                                              &selfProbeError);
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"TCVMPROBE SELF %@: %@", selfProbeOK ? @"PASS" : @"FAIL",
                 selfProbeOK ? (selfProbeSummary ?: @"") :
                     (selfProbeError.localizedDescription ?: @"unknown")]);
+        }
+        if (!selfProbeOK) {
+            NSArray<NSString *> *tracers = @[@"adid",
+                @"fairplayd.A2", @"MobileBackupCacheDeleteService"];
+            for (NSString *tracerName in tracers) {
+                NSError *tracerError = nil;
+                BOOL ok = [TCInjector.shared
+                    runPtraceProbeFromTracerNamed:tracerName
+                                         logBlock:^(NSString *line) {
+                        TCTweakCoreWatcherLog(line);
+                    } error:&tracerError];
+                if (!ok) {
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"TRACEPROBE %@ failed: %@", tracerName,
+                        tracerError.localizedDescription ?: @"unknown"]);
+                    continue;
+                }
+                TCProcessInfo *selfInfo = [TCProcess.shared
+                    processForPID:getpid()];
+                if (selfInfo.procAddress) {
+                    uint32_t lf = [k read32OrZero:
+                        selfInfo.procAddress + 0x448];
+                    uint32_t fixed = lf & ~(0x400u | 0x800u);
+                    BOOL wrote = [k writeBuffer:selfInfo.procAddress + 0x448
+                                          input:&fixed size:4];
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"TRACEPROBE cleared self lflag 0x%x -> 0x%x wrote=%d",
+                        lf, fixed, wrote]);
+                }
+                NSString *afterSummary = nil;
+                NSError *afterError = nil;
+                BOOL afterOK = TCExecProbeSelfTest(&afterSummary,
+                                                   &afterError);
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"TCVMPROBE SELF-AFTER-TRACER %@: %@",
+                    afterOK ? @"PASS" : @"FAIL",
+                    afterOK ? (afterSummary ?: @"") :
+                        (afterError.localizedDescription ?: @"unknown")]);
+                if (afterOK) break;
+            }
         }
         NSError *hookError = nil;
         BOOL hooked = NO;

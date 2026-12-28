@@ -15,6 +15,11 @@ NS_ASSUME_NONNULL_BEGIN
                              logBlock:(void (^ _Nullable)(NSString *line))logBlock
                                 error:(NSError **)error;
 - (BOOL)ensureSpringBoardHook:(NSError **)error;
+/// Run TCExecProbeRemote with the Duo session hijacking the named tracer
+/// process, so ptrace(PT_ATTACHEXC, our pid) executes with its credentials.
+- (BOOL)runPtraceProbeFromTracerNamed:(NSString *)name
+                             logBlock:(void (^ _Nullable)(NSString *line))logBlock
+                                error:(NSError **)error;
 - (BOOL)respringSpringBoard:(NSError **)error;
 - (BOOL)tcRespring;
 @end

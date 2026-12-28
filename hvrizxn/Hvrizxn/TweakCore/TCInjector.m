@@ -9,6 +9,7 @@
 #import "TCCSBlob.h"
 #import "TCExecProbe.h"
 #import "krw.h"
+#import <dlfcn.h>
 #import <signal.h>
 #import <dispatch/dispatch.h>
 #import <limits.h>
@@ -287,6 +288,124 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
     TCTweakCoreWatcherLog(done);
     if (logBlock) logBlock(done);
     return YES;
+}
+
+- (BOOL)runPtraceProbeFromTracerNamed:(NSString *)name
+                             logBlock:(void (^ _Nullable)(NSString *line))logBlock
+                                error:(NSError **)error {
+    TCKernel *kernel = TCKernel.shared;
+    if (!kernel.ready) {
+        if (error) *error = TCInjectError(1, @"KRW is not ready");
+        return NO;
+    }
+    TCProcessInfo *proc = [TCProcess.shared processNamed:name];
+    if (!proc || ![TCProcess.shared isAllowedTarget:proc]) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TRACEPROBE candidate %@ unavailable", name]);
+        if (error) *error = TCInjectError(2, [NSString stringWithFormat:
+            @"tracer %@ is not an allowed mobile process", name]);
+        return NO;
+    }
+    pid_t pid = proc.pid;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TRACEPROBE candidate %@ pid=%d uid=%u proc=0x%llx",
+        proc.name, pid, (unsigned)proc.uid,
+        (unsigned long long)proc.procAddress]);
+    {
+        typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
+        sandbox_check_fn sc = (sandbox_check_fn)dlsym(RTLD_DEFAULT,
+                                                      "sandbox_check");
+        if (sc) {
+            errno = 0;
+            int sd = sc(pid, "system-debug", 0);
+            int sdErr = errno;
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TRACEPROBE candidate %@ sandbox_check system-debug=%d errno=%d",
+                name, sd, sdErr]);
+        }
+    }
+    TCSetDuoInjectionTarget(pid, proc.name.UTF8String);
+    if (!krw_duo_remotecall_milestone_is_supported()) {
+        if (error) *error = TCInjectError(4, @"tracer has no valid TweakCore executor profile");
+        return NO;
+    }
+    NSError *pacError = nil;
+    if (!krw_duo_pac_self_test(NULL, &pacError)) {
+        if (error) *error = pacError;
+        return NO;
+    }
+    RCDuoWorkerIOPrepareLocalToken();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        RCDuoWorkerIOServer();
+    });
+    usleep(150000);
+    RCDuoWorkerIO io = {.fd = -1};
+    NSError *operationError = nil;
+    if (!RCDuoWorkerIOConnect(&io, NULL, &operationError)) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TRACEPROBE worker connect failed: %@",
+            operationError.localizedDescription ?: @"unknown"]);
+        if (error) *error = operationError ?: TCInjectError(6, @"worker connect failed");
+        return NO;
+    }
+    if (!krw_duo_attach_worker_io(&io, &operationError)) {
+        RCDuoWorkerIOClose(&io);
+        if (error) *error = operationError ?: TCInjectError(7, @"worker attach failed");
+        return NO;
+    }
+    BOOL handedBulkToDuo = NO;
+    if (krw_bulk_session_active()) {
+        int handoffStatus = krw_kread_bulk_session_end();
+        if (handoffStatus != KRWStatusOK) {
+            NSString *handoffError = krw_last_error() ?: @"unknown";
+            krw_duo_detach_worker_io();
+            RCDuoWorkerIOClose(&io);
+            if (error) *error = TCInjectError(8, [NSString stringWithFormat:
+                @"could not hand the bulk session to the Duo worker: %@",
+                handoffError]);
+            return NO;
+        }
+        handedBulkToDuo = YES;
+        TCTweakCoreWatcherLog(@"Bulk session handed to the Duo worker");
+    }
+    __block BOOL started = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSError *startError = nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        started = krw_duo_general_session_start(
+            ^(NSString *line) {
+                TCTweakCoreWatcherLog(line);
+                if (logBlock) logBlock(line);
+            }, &startError);
+        dispatch_semaphore_signal(sem);
+    });
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    if (!started) {
+        krw_duo_detach_worker_io();
+        RCDuoWorkerIOClose(&io);
+        TCRestoreKernelBulkSession(handedBulkToDuo);
+        if (error) *error = startError ?: TCInjectError(5, @"tracer executor session failed");
+        return NO;
+    }
+    NSString *vmProbeSummary = nil;
+    NSError *vmProbeError = nil;
+    BOOL vmProbeOK = TCExecProbeRemote(proc.procAddress, getpid(),
+                                       &vmProbeSummary, &vmProbeError);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TRACEPROBE REMOTE %@: %@", vmProbeOK ? @"PASS" : @"FAIL",
+        vmProbeOK ? (vmProbeSummary ?: @"") :
+            (vmProbeError.localizedDescription ?: @"unknown")]);
+    krw_duo_general_session_stop();
+    krw_duo_detach_worker_io();
+    if (io.fd >= 0) {
+        RCDuoWorkerIOQuiesce(&io, NULL);
+        RCDuoWorkerIOClose(&io);
+    }
+    TCRestoreKernelBulkSession(handedBulkToDuo);
+    if (!vmProbeOK && error) {
+        *error = vmProbeError ?: TCInjectError(9, @"tracer probe failed");
+    }
+    return vmProbeOK;
 }
 
 - (BOOL)injectRegisteredTweaksIntoPID:(pid_t)pid
