@@ -6,6 +6,7 @@
 #import "krw.h"
 
 #import <crt_externs.h>
+#import <dispatch/dispatch.h>
 #import <dlfcn.h>
 #import <errno.h>
 #import <limits.h>
@@ -1494,27 +1495,82 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                 (unsigned long long)EPNormalizePointer(parentProc),
                 sc ? sc(1, "system-debug", 0) : -99,
                 sc ? sc(getpid(), "system-debug", 0) : -99]);
-            /* Try PT_ATTACHEXC against ourselves: subject=us (mask bit26=1),
-             * target=us (get-task-allow=1 for AMFI). Sandbox may allow
-             * self-debug even though it denies debugging other processes. */
-            EPMsgbuf saPre = EPMsgbufSnapshot(kernel);
-            errno = 0;
-            int saRet = ptrace(14 /* PT_ATTACHEXC */, getpid(), NULL, 0);
-            int saErr = errno;
+            /* Try PT_ATTACHEXC against ourselves on a helper thread while this
+             * thread watches TXM/lflag/p_pptr via KRW and repairs the side
+             * effects (self-reparent, P_LTRACED bits) if the syscall lands. */
+            uint64_t savedPptrRaw = 0;
+            uint32_t savedPpid = 0;
+            (void)EPRead(kernel, selfInfo.procAddress + 0x10,
+                         &savedPptrRaw, 8);
+            (void)EPRead(kernel, selfInfo.procAddress + 0x20,
+                         &savedPpid, 4);
             TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"TCVMPROBE SELF ptrace(PT_ATTACHEXC, self %d) ret=%d errno=%d",
-                (int)getpid(), saRet, saErr]);
-            EPLogMsgbufDelta(kernel, saPre, @"PT_ATTACHEXC-self");
-            if (saRet == 0) {
-                usleep(20000);
-                (void)EPRead(kernel, txm + 0x30, &allowsWord,
-                             sizeof(allowsWord));
+                @"TCVMPROBE SELF saved p_pptr raw=0x%llx p_ppid=%u",
+                (unsigned long long)savedPptrRaw, savedPpid]);
+            __block int saRet = -999;
+            __block int saErr = 0;
+            dispatch_async(dispatch_get_global_queue(
+                QOS_CLASS_USER_INITIATED, 0), ^{
+                errno = 0;
+                int r = ptrace(14 /* PT_ATTACHEXC */, getpid(), NULL, 0);
+                int e = errno;
+                __sync_synchronize();
+                saRet = r;
+                saErr = e;
+            });
+            for (int tick = 0; tick < 12; ++tick) {
+                usleep(100000);
+                uint64_t curAllows = 0;
+                (void)EPRead(kernel, txm + 0x30, &curAllows, 8);
+                if (curAllows & 1) allowsWord = curAllows;
                 uint32_t lf = [kernel read32OrZero:
                     selfInfo.procAddress + 0x448];
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"TCVMPROBE SELF after self-attach allows=0x%llx bit0=%llu lflag=0x%x",
-                    (unsigned long long)allowsWord,
-                    (unsigned long long)(allowsWord & 1), lf]);
+                uint64_t pptr = 0;
+                (void)EPRead(kernel, selfInfo.procAddress + 0x10,
+                             &pptr, 8);
+                uint32_t ppid = [kernel read32OrZero:
+                    selfInfo.procAddress + 0x20];
+                __sync_synchronize();
+                int observedRet = saRet;
+                int observedErr = saErr;
+                if (tick == 0 || (curAllows & 1) ||
+                    (lf & 0xC00u) || pptr != savedPptrRaw ||
+                    ppid != savedPpid || observedRet != -999) {
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"TCVMPROBE SELF self-attach tick=%d allows=0x%llx bit0=%llu lflag=0x%x pptrChanged=%d ppid=%u ret=%d errno=%d",
+                        tick, (unsigned long long)curAllows,
+                        (unsigned long long)(curAllows & 1), lf,
+                        pptr != savedPptrRaw, ppid, observedRet,
+                        observedErr]);
+                }
+                if (lf & (0x400u | 0x800u)) {
+                    uint32_t fixed = lf & ~(0x400u | 0x800u);
+                    BOOL w = [kernel writeBuffer:
+                        selfInfo.procAddress + 0x448
+                                          input:&fixed size:4];
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"TCVMPROBE SELF observer cleared traced bits 0x%x -> 0x%x wrote=%d",
+                        lf, fixed, w]);
+                }
+                if (pptr != savedPptrRaw) {
+                    BOOL w1 = [kernel writeBuffer:
+                        selfInfo.procAddress + 0x10
+                                          input:&savedPptrRaw size:8];
+                    BOOL w2 = NO;
+                    if (savedPpid == 1) {
+                        w2 = [kernel writeBuffer:
+                            selfInfo.procAddress + 0x20
+                                          input:&savedPpid size:4];
+                    }
+                    uint64_t back = 0;
+                    (void)EPRead(kernel, selfInfo.procAddress + 0x10,
+                                 &back, 8);
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"TCVMPROBE SELF observer restored p_pptr wrote=%d wrotePpid=%d back=0x%llx ok=%d",
+                        w1, w2, (unsigned long long)back,
+                        back == savedPptrRaw]);
+                }
+                if (observedRet != -999) break;
             }
             if ((allowsWord & 1) == 0) {
                 EPMsgbuf tmPre = EPMsgbufSnapshot(kernel);
