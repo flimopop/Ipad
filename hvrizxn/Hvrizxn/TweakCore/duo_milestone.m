@@ -10845,7 +10845,9 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
             goto cleanup;
         }
         if (KRWDuoRemoteCallCurrentTarget() ==
-                KRWDuoRemoteCallTarget24A446A15) {
+                KRWDuoRemoteCallTarget24A446A15 ||
+            KRWDuoRemoteCallCurrentTarget() ==
+                KRWDuoRemoteCallTarget24A446IPad146) {
             // The second list thread can be blocked in an indefinite kernel
             // wait, so AST_GUARD is never consumed and the first-exception
             // wait times out. Prefer a runnable non-main thread.

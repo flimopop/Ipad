@@ -228,7 +228,7 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 sc ? sc(getpid(), "system-debug", 0) : -99,
                 sc ? sc(37, "system-debug", 0) : -99]);
             NSMutableArray<NSString *> *tracerNames = [NSMutableArray array];
-            for (NSString *n in @[@"adid", @"fairplayd.A2",
+            for (NSString *n in @[@"fairplayd.A2", @"adid",
                     @"MobileBackupCacheDeleteService"]) {
                 if (![tracerNames containsObject:n]) [tracerNames addObject:n];
             }
@@ -260,6 +260,18 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             NSUInteger attempts = 0;
             for (NSString *tracerName in tracerNames) {
                 if (attempts >= 6) break;
+                if (sc) {
+                    TCProcessInfo *cand = [TCProcess.shared
+                        processNamed:tracerName];
+                    if (!cand) continue;
+                    int sd = sc(cand.pid, "system-debug", 0);
+                    if (sd != 0) {
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"TRACEPROBE skip %@ pid=%d sandbox_check system-debug=%d",
+                            tracerName, cand.pid, sd]);
+                        continue;
+                    }
+                }
                 attempts++;
                 NSError *tracerError = nil;
                 BOOL ok = [TCInjector.shared
