@@ -32,10 +32,12 @@ jobs:
           fi
           xcodegen --version
 
-      - name: Static sanity checks (iPad14,6 profile + offsets)
+      - name: Static sanity checks (Terminus core + offsets)
         run: |
           set -euo pipefail
-          grep -q 'ipad14,6-24A446' Hvrizxn/Terminus/krw/target_profile.m
+          grep -q 'krw_kernel_layout_resolve' Hvrizxn/Terminus/kaslr/kernel_layout.c
+          grep -q 'openStableSocketCarrierWithError' Hvrizxn/Terminus/krw/krw_socket.m
+          grep -q 'krw_kread_bulk_session_begin' Hvrizxn/Terminus/krw/krw_legacy.m
           grep -q 'KRWDuoRemoteCallTarget24A446IPad146' Hvrizxn/TweakCore/offsets_24a94425.h
           grep -q 'KRWDuoRemoteCallTarget24A446IPad146' Hvrizxn/TweakCore/duo_milestone.m
           grep -q '0xfffffe000b6bc540' Hvrizxn/TweakCore/offsets_24a94425.h

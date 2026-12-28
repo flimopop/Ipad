@@ -2,14 +2,11 @@
 #import "TCWatcher.h"
 #import "TCVirtualFS.h"
 #import "../Terminus/krw/krw.h"
-#import "../Terminus/krw/target_profile.h"
 #import <sys/sysctl.h>
 #import <sys/time.h>
 #import <unistd.h>
 
-@implementation TCKernel {
-    BOOL _bulkOpen;
-}
+@implementation TCKernel
 
 + (instancetype)shared {
     static TCKernel *kernel;
@@ -59,27 +56,19 @@
         [fm removeItemAtPath:self.markerPath error:nil];
         return;
     }
-    // TweakCore keeps its own single KRW owner alive; a leftover marker after
-    // a TweakCore crash is cleared so the watcher can reinitialize without a
-    // device reboot.
+    // A leftover marker after a TweakCore crash is cleared so the watcher can
+    // reinitialize without a device reboot.
     [self emit:@"[TweakCore] Clearing leftover bulk-session marker for this boot"];
     [fm removeItemAtPath:self.markerPath error:nil];
 }
 
-- (BOOL)start:(NSError **)error {
+- (BOOL)start:(NSError **error) {
     if (self.ready) return YES;
     [TCVirtualFS.shared prepareDirectories:nil];
     NSString *machine = [self sysctlString:"hw.machine"];
     NSString *build = [self sysctlString:"kern.osversion"];
-    const KRWTargetProfile *profile = KRWTargetProfileFind(machine, build);
-    if (!profile) {
-        if (error) *error = [NSError errorWithDomain:@"TweakCore"
-            code:1 userInfo:@{NSLocalizedDescriptionKey:
-                [NSString stringWithFormat:@"Unsupported Terminus target %@/%@",
-                    machine, build]}];
-        return NO;
-    }
-    _profileIdentifier = [NSString stringWithUTF8String:profile->identifier];
+    _profileIdentifier = [NSString stringWithFormat:@"%@-%@",
+        machine, build];
     [self clearStaleMarkerIfNeeded];
 
     __weak typeof(self) weakSelf = self;
@@ -102,26 +91,11 @@
     _kernelSlide = info.kernelSlide;
     _kernelBase = info.kernelBase;
 
-    // Write the lease marker only around our own bulk session. The watcher
-    // keeps this session alive for the lifetime of the daemon.
+    // Write the lease marker only around our own session. The socket carrier
+    // keeps that session alive for the lifetime of the watcher.
     NSString *boot = [self bootID];
     [boot writeToFile:self.markerPath atomically:YES
              encoding:NSUTF8StringEncoding error:nil];
-    if (info.bulkReadWindowSize != 0) {
-        // The KBULK prelude ends with an ANE unload; the next ANE request has
-        // to follow within ~100 ms or the aned transport dies (observed twice,
-        // 121-123 ms after KBULK BEGIN). Hold every log line in memory until
-        // the first probe reads have started so no fsync sits in that window.
-        TCTweakCoreWatcherLogDeferBegin();
-        int begin = krw_kread_bulk_session_begin();
-        if (begin == KRWStatusOK) {
-            _bulkOpen = YES;
-        } else {
-            [self emit:[NSString stringWithFormat:
-                @"[TweakCore] bulk session begin failed: %@", krw_last_error()]];
-            TCTweakCoreWatcherLogDeferEndAndFlush();
-        }
-    }
     _ready = YES;
     [self emit:[NSString stringWithFormat:
         @"[TweakCore] Terminus ready profile=%@ slide=0x%llx base=0x%llx",
@@ -130,10 +104,6 @@
 }
 
 - (void)stop {
-    if (_bulkOpen) {
-        krw_kread_bulk_session_end();
-        _bulkOpen = NO;
-    }
     krw_deinit();
     [NSFileManager.defaultManager removeItemAtPath:self.markerPath error:nil];
     _ready = NO;
