@@ -284,51 +284,92 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
             (unsigned long long)task, (unsigned long long)map]);
         return NO;
     }
-    uint64_t entry = 0;
-    uint32_t flags = 0, scanned = 0;
-    if (!EPFindEntry(kernel, map, va, &entry, &flags, &scanned)) {
-        if (error) *error = EPError(5, [NSString stringWithFormat:
-            @"vm_map entry not found va=0x%llx scanned=%u map=0x%llx",
-            (unsigned long long)va, scanned, (unsigned long long)map]);
-        return NO;
-    }
-    TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"TCVMPROBE SELF found task=0x%llx(via=%@) map=0x%llx entry=0x%llx "
-        @"scanned=%u %@",
-        (unsigned long long)task, fromProcRO ? @"proc_ro" : @"proc_task",
-        (unsigned long long)map, (unsigned long long)entry, scanned,
-        EPDescribeFlags(flags)]);
 
-    uint32_t oldFlags = 0, newFlags = 0;
-    if (!EPPatchEntryFlags(kernel, entry, &oldFlags, &newFlags)) {
-        if (error) *error = EPError(6, @"vm_map entry flag patch failed");
+    /* Same TXM manifest path as the SpringBoard probe, but on our own task
+     * and before the Duo setup, so it completes within seconds of KRW init. */
+    uint64_t pmapRaw = 0, pmap = 0, txmRaw = 0, txm = 0;
+    if (EPRead(kernel, map + 0x58, &pmapRaw, sizeof(pmapRaw))) {
+        pmap = EPNormalizePointer(pmapRaw);
+    }
+    if (pmap && EPRead(kernel, pmap + 0x88, &txmRaw, sizeof(txmRaw))) {
+        txm = EPNormalizePointer(txmRaw);
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCVMPROBE SELF task=0x%llx(via=%@) map=0x%llx pmap=0x%llx "
+        @"txmRaw=0x%llx txm=0x%llx",
+        (unsigned long long)task, fromProcRO ? @"proc_ro" : @"proc_task",
+        (unsigned long long)map, (unsigned long long)pmap,
+        (unsigned long long)txmRaw, (unsigned long long)txm]);
+    if (txm < 0xffff800000000000ULL || txm == ~0ULL) {
+        if (error) *error = EPError(9, @"could not resolve self TXM space");
+        return NO;
+    }
+
+    uint64_t allowsWord = 0;
+    if (!EPRead(kernel, txm + 0x30, &allowsWord, sizeof(allowsWord))) {
+        if (error) *error = EPError(10, @"self TXM allowsInvalidCode unreadable");
         return NO;
     }
     TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"TCVMPROBE SELF patched entry=0x%llx %@ -> %@",
-        (unsigned long long)entry,
-        EPDescribeFlags(oldFlags), EPDescribeFlags(newFlags)]);
+        @"TCVMPROBE SELF txm allows=0x%llx bit0=%llu",
+        (unsigned long long)allowsWord,
+        (unsigned long long)(allowsWord & 1)]);
+    if ((allowsWord & 1) == 0) {
+        uint8_t one = 1;
+        BOOL wrote = [kernel writeBuffer:txm + 0x30 input:&one size:1];
+        uint64_t afterWord = 0;
+        BOOL afterOK = EPRead(kernel, txm + 0x30, &afterWord,
+                              sizeof(afterWord));
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE SELF txm allows write1=%d afterOK=%d after=0x%llx",
+            wrote, afterOK, (unsigned long long)afterWord]);
+        if (!wrote || !afterOK || (afterWord & 1) == 0) {
+            if (error) *error = EPError(11, @"self TXM allowsInvalidCode not set");
+            return NO;
+        }
+        allowsWord = afterWord;
+    }
 
     memcpy(page, kEPPayload, sizeof(kEPPayload));
     kern_return_t kr = mach_vm_protect(mach_task_self(),
         (mach_vm_address_t)va, 0x4000, FALSE,
         VM_PROT_READ | VM_PROT_EXECUTE);
-    int mpRet = -999;
-    int mpErrno = 0;
-    if (kr != KERN_SUCCESS) {
-        errno = 0;
-        mpRet = mprotect(page, 0x4000, PROT_READ | PROT_EXEC);
-        mpErrno = errno;
-    }
     TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"TCVMPROBE SELF protect mach_vm_protect=0x%x mprotect=%d errno=%d",
-        (unsigned)kr, mpRet, mpErrno]);
-    if (kr != KERN_SUCCESS && mpRet != 0) {
-        if (error) *error = EPError(7, [NSString stringWithFormat:
-            @"could not make page executable kr=0x%x errno=%d",
-            (unsigned)kr, mpErrno]);
+        @"TCVMPROBE SELF protect mach_vm_protect=0x%x",
+        (unsigned)kr]);
+    if (kr != KERN_SUCCESS) {
+        if (error) *error = EPError(12, [NSString stringWithFormat:
+            @"self mach_vm_protect failed kr=0x%x", (unsigned)kr]);
         return NO;
     }
+
+    uint64_t entry = 0;
+    uint32_t flags = 0, scanned = 0;
+    BOOL found = EPFindEntry(kernel, map, va, &entry, &flags, &scanned);
+    if (found) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE SELF found entry=0x%llx scanned=%u %@",
+            (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
+    } else {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE SELF entry lookup failed va=0x%llx scanned=%u",
+            (unsigned long long)va, scanned]);
+    }
+    BOOL associated = found &&
+        (flags & EPFlagCSMAssociated) &&
+        (flags & EPFlagXNUUserDebug) &&
+        ((flags & EPFlagProtMask) >> EPFlagProtShift) ==
+            (VM_PROT_READ | VM_PROT_EXECUTE);
+    if (!associated) {
+        if (error) *error = EPError(13, [NSString stringWithFormat:
+            @"TXM refused self debug region (found=%d flags=0x%08x)",
+            found, flags]);
+        return NO;
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCVMPROBE SELF TXM debug region associated entry=0x%llx",
+        (unsigned long long)entry]);
+
     __builtin___clear_cache((char *)page, (char *)page + 0x4000);
     uint32_t (*fn)(void) = (uint32_t (*)(void))((uintptr_t)page);
     uint32_t result = fn();
