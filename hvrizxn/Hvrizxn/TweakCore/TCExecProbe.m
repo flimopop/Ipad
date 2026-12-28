@@ -16,6 +16,7 @@
 extern int mach_vm_protect(uint32_t target_task, uint64_t address,
                            uint64_t size, int set_maximum,
                            int new_protection);
+extern int ptrace(int request, int pid, void *addr, int data);
 
 /*
  * xnu-13432 / 24A446 vm_map_entry layout (from the kernel type encodings and
@@ -205,6 +206,13 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
     if (!kernel.ready) {
         if (error) *error = EPError(1, @"KRW is not ready");
         return NO;
+    }
+    {
+        int ptRet = ptrace(0 /* PT_TRACE_ME */, 0, NULL, 0);
+        int ptErrno = errno;
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPDIAG self ptrace(PT_TRACE_ME) ret=%d errno=%d",
+            ptRet, ptErrno]);
     }
     TCProcessInfo *selfInfo =
         [TCProcess.shared processForPID:getpid()];
@@ -424,9 +432,9 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
         @"TCVMPROBE REMOTE found entry=0x%llx scanned=%u %@",
         (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
 
-    /* Read-only diagnostic: pmap->txm_addr_space (pmap+0x88) and the
-     * allowsInvalidCode byte (txm_addr_space+0x30). */
+    /* Read-only diagnostics (diag build: no writes, no target faults). */
     {
+        uint64_t slide = kernel.kernelSlide;
         uint64_t pmapRaw = 0, txmRaw = 0, txmWord = 0;
         uint64_t pmap = 0, txm = 0;
         if (EPRead(kernel, map + 0x58, &pmapRaw, sizeof(pmapRaw))) {
@@ -439,27 +447,57 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
             (void)EPRead(kernel, txm + 0x30, &txmWord, sizeof(txmWord));
         }
         TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"TCVMPROBE REMOTE txm pmap=0x%llx txm=0x%llx word30=0x%llx allows=%u",
-            (unsigned long long)pmap, (unsigned long long)txm,
-            (unsigned long long)txmWord,
-            (unsigned)(txmWord & 1ULL)]);
+            @"EPDIAG slide=0x%llx map=0x%llx pmapRaw=0x%llx pmap=0x%llx txmRaw=0x%llx txm=0x%llx word30=0x%llx",
+            (unsigned long long)slide, (unsigned long long)map,
+            (unsigned long long)pmapRaw, (unsigned long long)pmap,
+            (unsigned long long)txmRaw, (unsigned long long)txm,
+            (unsigned long long)txmWord]);
+
+        uint64_t prRaw = 0;
+        if (EPRead(kernel, targetProcAddress + 0x18, &prRaw, sizeof(prRaw))) {
+            uint64_t pr = EPNormalizePointer(prRaw);
+            uint64_t f78 = 0;
+            if (EPIsKernelPointer(pr)) {
+                (void)EPRead(kernel, pr + 0x78, &f78, sizeof(f78));
+            }
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPDIAG target procRoRaw=0x%llx procRo=0x%llx [0x78]=0x%llx",
+                (unsigned long long)prRaw, (unsigned long long)pr,
+                (unsigned long long)f78]);
+        }
+        TCProcessInfo *selfInfo =
+            [TCProcess.shared processForPID:getpid()];
+        if (selfInfo && selfInfo.procAddress) {
+            uint64_t selfPrRaw = 0, selfPr = 0, selfF78 = 0;
+            if (EPRead(kernel, selfInfo.procAddress + 0x18, &selfPrRaw,
+                       sizeof(selfPrRaw))) {
+                selfPr = EPNormalizePointer(selfPrRaw);
+                if (EPIsKernelPointer(selfPr)) {
+                    (void)EPRead(kernel, selfPr + 0x78, &selfF78,
+                                 sizeof(selfF78));
+                }
+            }
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPDIAG self proc=0x%llx procRoRaw=0x%llx procRo=0x%llx [0x78]=0x%llx",
+                (unsigned long long)selfInfo.procAddress,
+                (unsigned long long)selfPrRaw, (unsigned long long)selfPr,
+                (unsigned long long)selfF78]);
+        }
+        const uint64_t gotSlots[] = {
+            0xfffffe00080dc520ULL, 0xfffffe00080dc528ULL,
+            0xfffffe00080dc5a0ULL, 0xfffffe00080dc890ULL,
+        };
+        for (int i = 0; i < 4; ++i) {
+            uint64_t v = 0;
+            BOOL ok = EPRead(kernel, gotSlots[i] + slide, &v, sizeof(v));
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPDIAG got[%d] slot=0x%llx ok=%d val=0x%016llx", i,
+                (unsigned long long)(gotSlots[i] + slide), ok,
+                (unsigned long long)v]);
+        }
     }
-
-    /* Strip AMFI from the MAC policy list first so the entitlement gates
-     * (proc_check_debug / proc_check_run_cs_invalid / library validation)
-     * stop running. Then PT_TRACE_ME inside SpringBoard reaches
-     * cs_allow_invalid() -> csm_allow_invalid_code() -> TXM. */
-    EPNullAmfiPolicy(kernel);
-
-    uint64_t ptraceArgs[8] = {0 /* PT_TRACE_ME */, 0, 0, 0, 0, 0, 0, 0};
-    uint64_t ptraceRet = ~0ULL;
-    NSError *ptraceError = nil;
-    BOOL ptraceOK = krw_duo_general_call_name("ptrace", ptraceArgs,
-                                              &ptraceRet, &ptraceError);
-    TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"TCVMPROBE REMOTE ptrace(PT_TRACE_ME) ok=%d ret=0x%llx err=%@",
-        ptraceOK, (unsigned long long)ptraceRet,
-        ptraceError.localizedDescription ?: @"none"]);
+    if (error) *error = EPError(90, @"diagnostic-only build");
+    return NO;
 
     /* Fault the page in as a plain anonymous RW page first. */
     callError = nil;
