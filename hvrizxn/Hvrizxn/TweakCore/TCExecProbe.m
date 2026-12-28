@@ -341,9 +341,21 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
         @"TCVMPROBE REMOTE found entry=0x%llx scanned=%u %@",
         (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
 
-    /* Fault the page in as a plain anonymous RW page first. Marking the entry
-     * vme_xnu_user_debug before the first write makes the write fault ask the
-     * pmap for an XNU_USER_DEBUG frame, and that mapping is refused. */
+    /* Walk the target through the same path a debugger uses:
+     * PT_TRACE_ME -> cs_allow_invalid() -> csm_allow_invalid_code(pmap) ->
+     * TXM AllowInvalidCode. If TXM grants it, vm_map_protect(RX) can register
+     * the page as a debug region by itself. */
+    uint64_t ptraceArgs[8] = {0 /* PT_TRACE_ME */, 0, 0, 0, 0, 0, 0, 0};
+    uint64_t ptraceRet = 0;
+    NSError *ptraceError = nil;
+    BOOL ptraceOK = krw_duo_general_call_name("ptrace", ptraceArgs,
+                                              &ptraceRet, &ptraceError);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCVMPROBE REMOTE ptrace(PT_TRACE_ME) ok=%d ret=0x%llx err=%@",
+        ptraceOK, (unsigned long long)ptraceRet,
+        ptraceError.localizedDescription ?: @"none"]);
+
+    /* Fault the page in as a plain anonymous RW page first. */
     callError = nil;
     if (!krw_duo_general_write(va, kEPPayload, sizeof(kEPPayload),
                                &callError)) {
@@ -359,46 +371,41 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
         @"TCVMPROBE REMOTE payload written 0x%016llx readback_ok=%d bytes=0x%016llx",
         (unsigned long long)va, rbOK, (unsigned long long)rbBytes]);
 
-    uint32_t oldFlags = 0, newFlags = 0;
-    if (!EPPatchEntryFlags(kernel, entry, &oldFlags, &newFlags)) {
-        if (error) *error = EPError(25, @"target vm_map flag patch failed");
-        return NO;
-    }
-    TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"TCVMPROBE REMOTE patched entry=0x%llx %@ -> %@",
-        (unsigned long long)entry,
-        EPDescribeFlags(oldFlags), EPDescribeFlags(newFlags)]);
-
     /* Prefer the Mach trap (no MAC mprotect hook). Fall back to mprotect. */
     kern_return_t kr = KERN_FAILURE;
     BOOL haveMachResult = NO;
+    uint64_t taskPort = 0;
+    BOOL haveTaskPort = NO;
     uint64_t selfSymAddr = (uint64_t)(uintptr_t)
         dlsym(RTLD_DEFAULT, "mach_task_self_");
     if (selfSymAddr) {
-        uint32_t taskPort = 0;
         NSError *readError = nil;
-        if (krw_duo_general_read(selfSymAddr, &taskPort, sizeof(taskPort),
+        if (krw_duo_general_read(selfSymAddr, &taskPort, sizeof(uint32_t),
                                  &readError) && taskPort) {
-            uint64_t vmArgs[8] = {taskPort, va, 0x4000, 0 /*set_max*/,
-                VM_PROT_READ | VM_PROT_EXECUTE, 0, 0, 0};
-            uint64_t vmRet = 0;
-            NSError *vmError = nil;
-            if (krw_duo_general_call_name("mach_vm_protect", vmArgs, &vmRet,
-                                          &vmError)) {
-                kr = (kern_return_t)(int32_t)(uint32_t)vmRet;
-                haveMachResult = YES;
-            } else {
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"TCVMPROBE REMOTE mach_vm_protect call failed: %@",
-                    vmError.localizedDescription ?: @"unknown"]);
-            }
+            haveTaskPort = YES;
         } else {
             TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"TCVMPROBE REMOTE mach_task_self_ read failed port=%u err=%@",
-                taskPort, readError.localizedDescription ?: @"unknown"]);
+                @"TCVMPROBE REMOTE mach_task_self_ read failed port=%llu err=%@",
+                (unsigned long long)taskPort,
+                readError.localizedDescription ?: @"unknown"]);
         }
     } else {
         TCTweakCoreWatcherLog(@"TCVMPROBE REMOTE mach_task_self_ unavailable");
+    }
+    if (haveTaskPort) {
+        uint64_t vmArgs[8] = {taskPort, va, 0x4000, 0 /*set_max*/,
+            VM_PROT_READ | VM_PROT_EXECUTE, 0, 0, 0};
+        uint64_t vmRet = 0;
+        NSError *vmError = nil;
+        if (krw_duo_general_call_name("mach_vm_protect", vmArgs, &vmRet,
+                                      &vmError)) {
+            kr = (kern_return_t)(int32_t)(uint32_t)vmRet;
+            haveMachResult = YES;
+        } else {
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE REMOTE mach_vm_protect call failed: %@",
+                vmError.localizedDescription ?: @"unknown"]);
+        }
     }
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"TCVMPROBE REMOTE mach_vm_protect ok=%d kr=0x%x",
@@ -410,6 +417,46 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
             @"TCVMPROBE REMOTE post-protect entry=0x%llx %@",
             (unsigned long long)entry,
             EPDescribeFlags((uint32_t)(postWord & 0xffffffffULL))]);
+    }
+    uint32_t postFlags = (uint32_t)(postWord & 0xffffffffULL);
+    BOOL associated = (postFlags & EPFlagCSMAssociated) &&
+        (postFlags & EPFlagXNUUserDebug) &&
+        ((postFlags & EPFlagProtMask) >> EPFlagProtShift) ==
+            (VM_PROT_READ | VM_PROT_EXECUTE);
+    if (!associated) {
+        /* Fallback: the monitor refused the debug region. Patch the entry
+         * flags directly and protect again (csm_associated skips TXM). */
+        uint32_t oldFlags = 0, newFlags = 0;
+        if (!EPPatchEntryFlags(kernel, entry, &oldFlags, &newFlags)) {
+            if (error) *error = EPError(25, @"target vm_map flag patch failed");
+            return NO;
+        }
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE REMOTE patched entry=0x%llx %@ -> %@",
+            (unsigned long long)entry,
+            EPDescribeFlags(oldFlags), EPDescribeFlags(newFlags)]);
+        if (haveTaskPort) {
+            uint64_t vmArgs[8] = {taskPort, va, 0x4000, 0,
+                VM_PROT_READ | VM_PROT_EXECUTE, 0, 0, 0};
+            uint64_t vmRet = 0;
+            NSError *vmError = nil;
+            if (krw_duo_general_call_name("mach_vm_protect", vmArgs, &vmRet,
+                                          &vmError)) {
+                kr = (kern_return_t)(int32_t)(uint32_t)vmRet;
+                haveMachResult = YES;
+            }
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE REMOTE mach_vm_protect retry ok=%d kr=0x%x",
+                haveMachResult, (unsigned)kr]);
+            postWord = 0;
+            if (EPRead(kernel, entry + EPEntryFlagsOffset, &postWord,
+                       sizeof(postWord))) {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"TCVMPROBE REMOTE post-protect2 entry=0x%llx %@",
+                    (unsigned long long)entry,
+                    EPDescribeFlags((uint32_t)(postWord & 0xffffffffULL))]);
+            }
+        }
     }
     if (!haveMachResult || kr != KERN_SUCCESS) {
         uint64_t mpArgs[8] = {va, 0x4000,
