@@ -255,6 +255,73 @@ static NSString *EPDescribeFlags(uint32_t flags) {
         (unsigned)((flags & EPFlagXNUUserDebug) != 0)];
 }
 
+static void EPDumpCredLabel(TCKernel *kernel, uint64_t proc, const char *who,
+                            int amfiSlot, int sbSlot) {
+    uint64_t procRO = 0, cred = 0, crRaw = 0, crLabel = 0;
+    if (!proc || !EPRead(kernel, proc + 0x18, &procRO, 8)) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPDIAG label %s proc=0x%llx ro-read-fail", who,
+            (unsigned long long)proc]);
+        return;
+    }
+    procRO = EPNormalizePointer(procRO);
+    if (!EPIsKernelPointer(procRO) ||
+        !EPRead(kernel, procRO + 0x30, &cred, 8)) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPDIAG label %s ro=0x%llx cred-read-fail", who,
+            (unsigned long long)procRO]);
+        return;
+    }
+    cred = EPNormalizePointer(cred);
+    if (!EPIsKernelPointer(cred) ||
+        !EPRead(kernel, cred + 0x78, &crRaw, 8)) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPDIAG label %s cred=0x%llx crlabel-read-fail", who,
+            (unsigned long long)cred]);
+        return;
+    }
+    crLabel = EPNormalizePointer(crRaw);
+    uint64_t owner = 0, slots[4] = {0};
+    if (EPIsKernelPointer(crLabel)) {
+        (void)EPRead(kernel, crLabel, &owner, 8);
+        (void)EPRead(kernel, crLabel + 8, slots, sizeof(slots));
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPDIAG label %s proc=0x%llx ro=0x%llx cred=0x%llx crRaw=0x%llx crLabel=0x%llx owner=0x%llx slots=%llx,%llx,%llx,%llx amfiSlot=%d sbSlot=%d",
+        who, (unsigned long long)proc, (unsigned long long)procRO,
+        (unsigned long long)cred, (unsigned long long)crRaw,
+        (unsigned long long)crLabel, (unsigned long long)owner,
+        (unsigned long long)slots[0], (unsigned long long)slots[1],
+        (unsigned long long)slots[2], (unsigned long long)slots[3],
+        amfiSlot, sbSlot]);
+    if (amfiSlot >= 0 && amfiSlot < 4 && slots[amfiSlot]) {
+        uint64_t ent = EPNormalizePointer(slots[amfiSlot]);
+        uint64_t ew[8] = {0};
+        BOOL ok = EPIsKernelPointer(ent) &&
+            EPRead(kernel, ent, ew, sizeof(ew));
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPDIAG label %s amfiEnt raw=0x%llx norm=0x%llx ok=%d q=%llx,%llx,%llx,%llx",
+            who, (unsigned long long)slots[amfiSlot],
+            (unsigned long long)ent, ok,
+            (unsigned long long)ew[0], (unsigned long long)ew[1],
+            (unsigned long long)ew[2], (unsigned long long)ew[3]]);
+    }
+    if (sbSlot >= 0 && sbSlot < 4 && slots[sbSlot]) {
+        uint64_t sb = EPNormalizePointer(slots[sbSlot]);
+        uint64_t sw[12] = {0};
+        BOOL ok = EPIsKernelPointer(sb) &&
+            EPRead(kernel, sb, sw, sizeof(sw));
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPDIAG label %s sb raw=0x%llx norm=0x%llx ok=%d q=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx",
+            who, (unsigned long long)slots[sbSlot],
+            (unsigned long long)sb, ok,
+            (unsigned long long)sw[0], (unsigned long long)sw[1],
+            (unsigned long long)sw[2], (unsigned long long)sw[3],
+            (unsigned long long)sw[4], (unsigned long long)sw[5],
+            (unsigned long long)sw[6], (unsigned long long)sw[7]]);
+    }
+}
+
 static BOOL EPMemContains(const uint8_t *buf, size_t len,
                           const char *needle) {
     size_t n = strlen(needle);
@@ -394,6 +461,7 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
         uint64_t listAddr = 0xfffffe0007e9b0c0ULL + kernel.kernelSlide;
         uint32_t hdr[6] = {0};
         uint64_t entriesRaw = 0;
+        int amfiSlot = -1, sbSlot = -1;
         if (EPRead(kernel, listAddr, hdr, sizeof(hdr)) &&
             EPRead(kernel, listAddr + 0x18, &entriesRaw, sizeof(entriesRaw))) {
             uint64_t entries = EPNormalizePointer(entriesRaw);
@@ -422,12 +490,34 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                         (void)EPRead(kernel, ops + 0x4e8, &hook, 8);
                     }
                 }
+                int slot = -1;
+                uint64_t fieldOffRaw = 0;
+                if (EPRead(kernel, mpc + 0x30, &fieldOffRaw, 8)) {
+                    uint64_t fo = EPNormalizePointer(fieldOffRaw);
+                    int32_t s = -1;
+                    if (EPIsKernelPointer(fo) &&
+                        EPRead(kernel, fo, &s, sizeof(s))) {
+                        slot = s;
+                    }
+                }
+                if (strstr(name, "AMFI")) amfiSlot = slot;
+                if (strstr(name, "Sandbox")) sbSlot = slot;
                 TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"EPDIAG policy[%u] mpc=0x%llx name=%s hook4e8=0x%llx",
+                    @"EPDIAG policy[%u] mpc=0x%llx name=%s slot=%d hook4e8=0x%llx",
                     i, (unsigned long long)mpc, name[0] ? name : "?",
-                    (unsigned long long)hook]);
+                    slot, (unsigned long long)hook]);
             }
         }
+        uint64_t launchdRaw = 0, launchdProc = 0;
+        if (EPRead(kernel, selfInfo.procAddress + 0x10, &launchdRaw, 8)) {
+            launchdProc = EPNormalizePointer(launchdRaw);
+        }
+        TCProcessInfo *sbInfo = [TCProcess.shared processNamed:@"SpringBoard"];
+        EPDumpCredLabel(kernel, selfInfo.procAddress, "self",
+                        amfiSlot, sbSlot);
+        EPDumpCredLabel(kernel, launchdProc, "launchd", amfiSlot, sbSlot);
+        EPDumpCredLabel(kernel, sbInfo.procAddress, "SpringBoard",
+                        amfiSlot, sbSlot);
     }
     void *page = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANON, -1, 0);
