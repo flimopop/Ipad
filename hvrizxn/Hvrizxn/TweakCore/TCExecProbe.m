@@ -69,9 +69,15 @@ static NSError *EPError(NSInteger code, NSString *message) {
 
 static uint64_t EPNormalizePointer(uint64_t raw) {
     if (!raw) return 0;
+    /* 42-bit sign-extended form (covers the 0xfffffe... kernel map). */
     uint64_t c42 = raw & 0x3ffffffffffULL;
     if (c42 & 0x20000000000ULL) c42 |= ~0x3ffffffffffULL;
-    if (c42 >= 0xfffffe0000000000ULL && c42 != ~0ULL) return c42;
+    if (c42 >= 0xffff800000000000ULL && c42 != ~0ULL) return c42;
+    /* 47-bit kernel VA form: address bits 46:0, bit 55 selects TTBR1 and
+     * bits 63:56 / 54:47 hold the PAC. Covers TXM objects (0xfffffd...). */
+    uint64_t c47 = raw & 0x7fffffffffffULL;
+    if (c47 & 0x400000000000ULL) c47 |= ~0x7fffffffffffULL;
+    if (c47 >= 0xffff800000000000ULL && c47 != ~0ULL) return c47;
     uint64_t v = raw & 0x00ffffffffffffffULL;
     if (v & 0x0000800000000000ULL) v |= 0xff00000000000000ULL;
     if (v >= 0xfffff00000000000ULL && v != ~0ULL) return v;
@@ -79,7 +85,7 @@ static uint64_t EPNormalizePointer(uint64_t raw) {
 }
 
 static BOOL EPIsKernelPointer(uint64_t value) {
-    return value >= 0xfffffe0000000000ULL && value != ~0ULL;
+    return value >= 0xffff800000000000ULL && value != ~0ULL;
 }
 
 static BOOL EPRead(TCKernel *kernel, uint64_t address, void *buffer,
@@ -432,72 +438,63 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
         @"TCVMPROBE REMOTE found entry=0x%llx scanned=%u %@",
         (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
 
-    /* Read-only diagnostics (diag build: no writes, no target faults). */
-    {
-        uint64_t slide = kernel.kernelSlide;
-        uint64_t pmapRaw = 0, txmRaw = 0, txmWord = 0;
-        uint64_t pmap = 0, txm = 0;
-        if (EPRead(kernel, map + 0x58, &pmapRaw, sizeof(pmapRaw))) {
-            pmap = EPNormalizePointer(pmapRaw);
-        }
-        if (pmap && EPRead(kernel, pmap + 0x88, &txmRaw, sizeof(txmRaw))) {
-            txm = EPNormalizePointer(txmRaw);
-        }
-        if (txm) {
-            (void)EPRead(kernel, txm + 0x30, &txmWord, sizeof(txmWord));
-        }
-        TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"EPDIAG slide=0x%llx map=0x%llx pmapRaw=0x%llx pmap=0x%llx txmRaw=0x%llx txm=0x%llx word30=0x%llx",
-            (unsigned long long)slide, (unsigned long long)map,
-            (unsigned long long)pmapRaw, (unsigned long long)pmap,
-            (unsigned long long)txmRaw, (unsigned long long)txm,
-            (unsigned long long)txmWord]);
-
-        uint64_t prRaw = 0;
-        if (EPRead(kernel, targetProcAddress + 0x18, &prRaw, sizeof(prRaw))) {
-            uint64_t pr = EPNormalizePointer(prRaw);
-            uint64_t f78 = 0;
-            if (EPIsKernelPointer(pr)) {
-                (void)EPRead(kernel, pr + 0x78, &f78, sizeof(f78));
-            }
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"EPDIAG target procRoRaw=0x%llx procRo=0x%llx [0x78]=0x%llx",
-                (unsigned long long)prRaw, (unsigned long long)pr,
-                (unsigned long long)f78]);
-        }
-        TCProcessInfo *selfInfo =
-            [TCProcess.shared processForPID:getpid()];
-        if (selfInfo && selfInfo.procAddress) {
-            uint64_t selfPrRaw = 0, selfPr = 0, selfF78 = 0;
-            if (EPRead(kernel, selfInfo.procAddress + 0x18, &selfPrRaw,
-                       sizeof(selfPrRaw))) {
-                selfPr = EPNormalizePointer(selfPrRaw);
-                if (EPIsKernelPointer(selfPr)) {
-                    (void)EPRead(kernel, selfPr + 0x78, &selfF78,
-                                 sizeof(selfF78));
-                }
-            }
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"EPDIAG self proc=0x%llx procRoRaw=0x%llx procRo=0x%llx [0x78]=0x%llx",
-                (unsigned long long)selfInfo.procAddress,
-                (unsigned long long)selfPrRaw, (unsigned long long)selfPr,
-                (unsigned long long)selfF78]);
-        }
-        const uint64_t gotSlots[] = {
-            0xfffffe00080dc520ULL, 0xfffffe00080dc528ULL,
-            0xfffffe00080dc5a0ULL, 0xfffffe00080dc890ULL,
-        };
-        for (int i = 0; i < 4; ++i) {
-            uint64_t v = 0;
-            BOOL ok = EPRead(kernel, gotSlots[i] + slide, &v, sizeof(v));
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"EPDIAG got[%d] slot=0x%llx ok=%d val=0x%016llx", i,
-                (unsigned long long)(gotSlots[i] + slide), ok,
-                (unsigned long long)v]);
-        }
+    /* Resolve the target pmap's TXM address space (pmap->txm_addr_space at
+     * +0x88). The stored pointer is PAC-signed; valid kernel VAs are 47-bit
+     * sign-extended (bits 46:0), which covers the 0xfffffd... TXM region. */
+    uint64_t pmapRaw = 0, pmap = 0, txmRaw = 0, txm = 0;
+    if (EPRead(kernel, map + 0x58, &pmapRaw, sizeof(pmapRaw))) {
+        pmap = EPNormalizePointer(pmapRaw);
     }
-    if (error) *error = EPError(90, @"diagnostic-only build");
-    return NO;
+    if (pmap && EPRead(kernel, pmap + 0x88, &txmRaw, sizeof(txmRaw))) {
+        txm = EPNormalizePointer(txmRaw);
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCVMPROBE REMOTE pmapRaw=0x%llx pmap=0x%llx txmRaw=0x%llx txm=0x%llx",
+        (unsigned long long)pmapRaw, (unsigned long long)pmap,
+        (unsigned long long)txmRaw, (unsigned long long)txm]);
+    if (txm < 0xffff800000000000ULL || txm == ~0ULL) {
+        if (error) *error = EPError(30, @"could not resolve target TXM space");
+        return NO;
+    }
+
+    uint64_t txmWords[14] = {0};
+    BOOL txmWordsOK = EPRead(kernel, txm, txmWords, sizeof(txmWords));
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCVMPROBE REMOTE txm dump ok=%d", txmWordsOK]);
+    for (int i = 0; i < 14; ++i) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE REMOTE txm[+0x%02x]=0x%016llx", i * 8,
+            (unsigned long long)txmWords[i]]);
+    }
+    if (!txmWordsOK) {
+        if (error) *error = EPError(31, @"TXM address space is unreadable");
+        return NO;
+    }
+
+    uint64_t allowsWord = 0;
+    if (!EPRead(kernel, txm + 0x30, &allowsWord, sizeof(allowsWord))) {
+        if (error) *error = EPError(32, @"TXM allowsInvalidCode unreadable");
+        return NO;
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCVMPROBE REMOTE txm allows=0x%llx bit0=%llu",
+        (unsigned long long)allowsWord,
+        (unsigned long long)(allowsWord & 1));
+    if ((allowsWord & 1) == 0) {
+        uint8_t one = 1;
+        BOOL wrote = [kernel writeBuffer:txm + 0x30 input:&one size:1];
+        uint64_t afterWord = 0;
+        BOOL afterOK = EPRead(kernel, txm + 0x30, &afterWord,
+                              sizeof(afterWord));
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"TCVMPROBE REMOTE txm allows write1=%d afterOK=%d after=0x%llx",
+            wrote, afterOK, (unsigned long long)afterWord]);
+        if (!wrote || !afterOK || (afterWord & 1) == 0) {
+            if (error) *error = EPError(33, @"TXM allowsInvalidCode not set");
+            return NO;
+        }
+        allowsWord = afterWord;
+    }
 
     /* Fault the page in as a plain anonymous RW page first. */
     callError = nil;
@@ -567,59 +564,19 @@ BOOL TCExecProbeRemote(uint64_t targetProcAddress, NSString **summary,
         (postFlags & EPFlagXNUUserDebug) &&
         ((postFlags & EPFlagProtMask) >> EPFlagProtShift) ==
             (VM_PROT_READ | VM_PROT_EXECUTE);
-    if (!associated) {
-        /* Fallback: the monitor refused the debug region. Patch the entry
-         * flags directly and protect again (csm_associated skips TXM). */
-        uint32_t oldFlags = 0, newFlags = 0;
-        if (!EPPatchEntryFlags(kernel, entry, &oldFlags, &newFlags)) {
-            if (error) *error = EPError(25, @"target vm_map flag patch failed");
-            return NO;
-        }
+    if (!haveMachResult || kr != KERN_SUCCESS || !associated) {
         TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"TCVMPROBE REMOTE patched entry=0x%llx %@ -> %@",
-            (unsigned long long)entry,
-            EPDescribeFlags(oldFlags), EPDescribeFlags(newFlags)]);
-        if (haveTaskPort) {
-            uint64_t vmArgs[8] = {taskPort, va, 0x4000, 0,
-                VM_PROT_READ | VM_PROT_EXECUTE, 0, 0, 0};
-            uint64_t vmRet = 0;
-            NSError *vmError = nil;
-            if (krw_duo_general_call_name("mach_vm_protect", vmArgs, &vmRet,
-                                          &vmError)) {
-                kr = (kern_return_t)(int32_t)(uint32_t)vmRet;
-                haveMachResult = YES;
-            }
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"TCVMPROBE REMOTE mach_vm_protect retry ok=%d kr=0x%x",
-                haveMachResult, (unsigned)kr]);
-            postWord = 0;
-            if (EPRead(kernel, entry + EPEntryFlagsOffset, &postWord,
-                       sizeof(postWord))) {
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"TCVMPROBE REMOTE post-protect2 entry=0x%llx %@",
-                    (unsigned long long)entry,
-                    EPDescribeFlags((uint32_t)(postWord & 0xffffffffULL))]);
-            }
-        }
+            @"TCVMPROBE REMOTE TXM debug-region association failed "
+            @"haveMach=%d kr=0x%x associated=%d flags=0x%08x",
+            haveMachResult, (unsigned)kr, associated, postFlags]);
+        if (error) *error = EPError(34, [NSString stringWithFormat:
+            @"TXM refused debug region association (kr=0x%x flags=0x%08x)",
+            (unsigned)kr, postFlags]);
+        return NO;
     }
-    if (!haveMachResult || kr != KERN_SUCCESS) {
-        uint64_t mpArgs[8] = {va, 0x4000,
-            VM_PROT_READ | VM_PROT_EXECUTE, 0, 0, 0, 0, 0};
-        uint64_t mpRet = 0;
-        NSError *mpError = nil;
-        BOOL mpOK = krw_duo_general_call_name("mprotect", mpArgs, &mpRet,
-                                              &mpError);
-        TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"TCVMPROBE REMOTE mprotect ok=%d ret=0x%llx err=%@",
-            mpOK, (unsigned long long)mpRet,
-            mpError.localizedDescription ?: @"none"]);
-        if (!mpOK || (uint32_t)mpRet != 0) {
-            if (error) *error = EPError(27, [NSString stringWithFormat:
-                @"could not make target page executable kr=0x%x mret=0x%llx",
-                (unsigned)kr, (unsigned long long)mpRet]);
-            return NO;
-        }
-    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"TCVMPROBE REMOTE TXM debug region associated entry=0x%llx",
+        (unsigned long long)entry]);
 
     uint64_t result = 0;
     callError = nil;
