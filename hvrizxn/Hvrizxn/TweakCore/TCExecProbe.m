@@ -1477,6 +1477,42 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
         (unsigned long long)allowsWord,
         (unsigned long long)(allowsWord & 1)]);
     if ((allowsWord & 1) == 0) {
+        /* PT_TRACE_ME lets our own process ask the kernel to be traced by its
+         * parent (launchd). The MACF debug check runs against the parent's
+         * creds/sandbox, while AMFI checks the target (us, get-task-allow=1).
+         * On success the kernel calls cs_allow_invalid(self) -> TXM
+         * allowsInvalidCode=1. */
+        {
+            typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
+            sandbox_check_fn sc = (sandbox_check_fn)dlsym(RTLD_DEFAULT,
+                                                          "sandbox_check");
+            uint64_t parentProc = 0;
+            (void)EPRead(kernel, selfInfo.procAddress + 0x10,
+                         &parentProc, 8);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE SELF parent proc=0x%llx sandbox_check launchd1=%d self=%d",
+                (unsigned long long)EPNormalizePointer(parentProc),
+                sc ? sc(1, "system-debug", 0) : -99,
+                sc ? sc(getpid(), "system-debug", 0) : -99]);
+            EPMsgbuf tmPre = EPMsgbufSnapshot(kernel);
+            errno = 0;
+            int tmRet = ptrace(0 /* PT_TRACE_ME */, 0, NULL, 0);
+            int tmErr = errno;
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE SELF PT_TRACE_ME ret=%d errno=%d",
+                tmRet, tmErr]);
+            EPLogMsgbufDelta(kernel, tmPre, @"PT_TRACE_ME");
+            usleep(20000);
+            (void)EPRead(kernel, txm + 0x30, &allowsWord,
+                         sizeof(allowsWord));
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCVMPROBE SELF after PT_TRACE_ME allows=0x%llx bit0=%llu self lflag=0x%x",
+                (unsigned long long)allowsWord,
+                (unsigned long long)(allowsWord & 1),
+                [kernel read32OrZero:selfInfo.procAddress + 0x448]]);
+        }
+    }
+    if ((allowsWord & 1) == 0) {
         TCTweakCoreWatcherLog(@"TCVMPROBE SELF deferred: TXM allowsInvalidCode=0, P_LPPWAIT armed; trying direct self ptrace");
         /* SpringBoard's protobox denies syscall-unix 26 (ptrace), so the
          * remote approach cannot reach ptrace. Try ptrace directly from our
