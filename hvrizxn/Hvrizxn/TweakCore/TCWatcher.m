@@ -218,96 +218,46 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 selfProbeOK ? (selfProbeSummary ?: @"") :
                     (selfProbeError.localizedDescription ?: @"unknown")]);
         }
-        if (!selfProbeOK && EPIsSpringBoardProcROForged()) {
-            TCTweakCoreWatcherLog(
-                @"EPFORGE active; skipping daemon tracer probes");
-        }
-        static const BOOL kRunDaemonTracerProbes = NO;
-        if (!selfProbeOK && kRunDaemonTracerProbes &&
-            !EPIsSpringBoardProcROForged()) {
-            typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
-            sandbox_check_fn sc = (sandbox_check_fn)dlsym(RTLD_DEFAULT,
-                                                          "sandbox_check");
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"TCSANDBOXCHECK available=%d self=%d springboard37=%d",
-                sc != NULL,
-                sc ? sc(getpid(), "system-debug", 0) : -99,
-                sc ? sc(37, "system-debug", 0) : -99]);
-            NSMutableArray<NSString *> *tracerNames = [NSMutableArray array];
-            NSArray<NSString *> *maskTracers =
-                EPCollectMaskTracerCandidates(k);
-            for (NSString *n in maskTracers) {
-                if (![tracerNames containsObject:n]) [tracerNames addObject:n];
-            }
-            for (NSString *n in @[@"siriappintentsd", @"fairplayd.A2",
-                    @"adid", @"MobileBackupCacheDeleteService"]) {
-                if (![tracerNames containsObject:n]) [tracerNames addObject:n];
-            }
-            if (sc) {
-                NSArray<TCProcessInfo *> *mobiles =
-                    [TCProcess.shared mobileProcesses];
-                NSUInteger allowedCount = 0;
-                for (TCProcessInfo *pi in mobiles) {
-                    if (pi.pid == getpid() || !pi.name.length) continue;
-                    if ([pi.name isEqualToString:@"SpringBoard"] ||
-                        [pi.name isEqualToString:@"Hvrizxn"]) continue;
-                    int sd = sc(pi.pid, "system-debug", 0);
-                    if (sd == 0) {
-                        allowedCount++;
-                        TCTweakCoreWatcherLog([NSString stringWithFormat:
-                            @"TCSANDBOXCHECK %@ pid=%d uid=%u allows system-debug",
-                            pi.name, pi.pid, (unsigned)pi.uid]);
-                        if (![tracerNames containsObject:pi.name] &&
-                            tracerNames.count < 12) {
-                            [tracerNames addObject:pi.name];
-                        }
-                    }
-                }
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"TCSANDBOXCHECK scan uid501=%lu allows=%lu candidates=%lu",
-                    (unsigned long)mobiles.count, (unsigned long)allowedCount,
-                    (unsigned long)tracerNames.count]);
-            }
+        if (!selfProbeOK) {
+            NSArray<TCProcessInfo *> *tracers =
+                EPCollectAllMaskTracerCandidates(k);
             NSUInteger attempts = 0;
-            for (NSString *tracerName in tracerNames) {
-                if (attempts >= 6) break;
-                if (sc) {
-                    TCProcessInfo *cand = [TCProcess.shared
-                        processNamed:tracerName];
-                    if (!cand) continue;
-                    int sd = sc(cand.pid, "system-debug", 0);
-                    if (sd != 0) {
-                        TCTweakCoreWatcherLog([NSString stringWithFormat:
-                            @"TRACEPROBE skip %@ pid=%d sandbox_check system-debug=%d",
-                            tracerName, cand.pid, sd]);
-                        continue;
-                    }
-                }
+            for (TCProcessInfo *cand in tracers) {
+                if (attempts >= 16) break;
                 attempts++;
                 NSError *tracerError = nil;
                 BOOL ok = [TCInjector.shared
-                    runPtraceProbeFromTracerNamed:tracerName
-                                         logBlock:^(NSString *line) {
+                    runPtraceProbeWithProc:cand
+                                  logBlock:^(NSString *line) {
                         TCTweakCoreWatcherLog(line);
                     } error:&tracerError];
-                if (!ok) {
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"TRACEPROBE %@ failed: %@", tracerName,
-                        tracerError.localizedDescription ?: @"unknown"]);
-                    continue;
-                }
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"TRACEPROBE %@ pid=%d done ok=%d err=%@",
+                    cand.name, cand.pid, ok,
+                    tracerError.localizedDescription ?: @"none"]);
                 TCProcessInfo *selfInfo = [TCProcess.shared
                     processForPID:getpid()];
                 if (selfInfo.procAddress) {
                     uint32_t lf = [k read32OrZero:
                         selfInfo.procAddress + 0x448];
                     uint32_t fixed = lf & ~(0x400u | 0x800u);
-                    BOOL wrote = [k writeBuffer:selfInfo.procAddress + 0x448
-                                          input:&fixed size:4];
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"TRACEPROBE cleared self lflag 0x%x -> 0x%x wrote=%d",
-                        lf, fixed, wrote]);
+                    if (fixed != lf) {
+                        BOOL wrote = [k writeBuffer:
+                            selfInfo.procAddress + 0x448
+                                              input:&fixed size:4];
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"TRACEPROBE cleared self lflag 0x%x -> 0x%x wrote=%d",
+                            lf, fixed, wrote]);
+                    }
                 }
+                uint64_t allows = 0;
+                BOOL allowsRead = selfInfo.procAddress &&
+                    EPReadProcTXMAllows(k, selfInfo.procAddress, &allows);
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"TRACEPROBE %@ self txm allowsOK=%d allows=0x%llx bit0=%llu",
+                    cand.name, allowsRead, (unsigned long long)allows,
+                    (unsigned long long)(allows & 1)]);
+                if (!(allowsRead && (allows & 1))) continue;
                 NSString *afterSummary = nil;
                 NSError *afterError = nil;
                 BOOL afterOK = TCExecProbeSelfTest(&afterSummary,

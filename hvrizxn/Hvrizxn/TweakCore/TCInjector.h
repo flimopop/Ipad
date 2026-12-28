@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import "TCProcess.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -20,6 +21,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)runPtraceProbeFromTracerNamed:(NSString *)name
                              logBlock:(void (^ _Nullable)(NSString *line))logBlock
                                 error:(NSError **)error;
+/// Same, but for any process (including root daemons) resolved by the caller.
+- (BOOL)runPtraceProbeWithProc:(TCProcessInfo *)proc
+                      logBlock:(void (^ _Nullable)(NSString *line))logBlock
+                         error:(NSError **)error;
 - (BOOL)respringSpringBoard:(NSError **)error;
 - (BOOL)tcRespring;
 @end

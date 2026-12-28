@@ -11216,7 +11216,7 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
     RCLog(logger, @"RC DUO INJECT ast=0x%x code=0x%016llx state=issued",
           RCASTGuard, guardCode);
 
-    if (!RCWaitException(exceptionPort, &firstException, 10000,
+    if (!RCWaitException(exceptionPort, &firstException, 3500,
                          &operationError, @"SpringBoard EXC_GUARD")) {
         goto cleanup;
     }

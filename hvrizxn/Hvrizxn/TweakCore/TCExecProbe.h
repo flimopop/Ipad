@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import "TCProcess.h"
 
 @class TCKernel;
 
@@ -21,6 +22,15 @@ FOUNDATION_EXPORT BOOL TCExecProbeRemote(uint64_t targetProcAddress,
 /* Scan uid-501 processes' proc_ro->syscall_filter_mask for SYS_ptrace (26)
  * set and sandbox_check("system-debug") allowed; returns candidate names. */
 FOUNDATION_EXPORT NSArray<NSString *> *EPCollectMaskTracerCandidates(TCKernel *kernel);
+
+/* All-uid process scan for Duo-hijackable ptrace tracers (mask NULL or bit26,
+ * sandbox allows system-debug); priority daemons first. */
+FOUNDATION_EXPORT NSArray<TCProcessInfo *> *EPCollectAllMaskTracerCandidates(TCKernel *kernel);
+
+/* Read proc's TXMAddressSpace_t->allowsInvalidCode word (txm+0x30). */
+FOUNDATION_EXPORT BOOL EPReadProcTXMAllows(TCKernel *kernel,
+                                            uint64_t procAddress,
+                                            uint64_t *allowsOut);
 
 /* Temporary SpringBoard p_proc_ro forgery (syscall_filter_mask=NULL) used to
  * let SpringBoard call ptrace without the protobox syscall allowlist. */

@@ -18,6 +18,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable TCProcessInfo *)processForPID:(pid_t)pid;
 - (nullable TCProcessInfo *)processNamed:(NSString *)name;
 - (NSArray<TCProcessInfo *> *)mobileProcesses;
+- (NSArray<TCProcessInfo *> *)allProcesses;
 - (BOOL)isAllowedTarget:(TCProcessInfo *)process;
 @end
 

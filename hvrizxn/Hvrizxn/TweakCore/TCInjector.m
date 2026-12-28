@@ -293,11 +293,6 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
 - (BOOL)runPtraceProbeFromTracerNamed:(NSString *)name
                              logBlock:(void (^ _Nullable)(NSString *line))logBlock
                                 error:(NSError **)error {
-    TCKernel *kernel = TCKernel.shared;
-    if (!kernel.ready) {
-        if (error) *error = TCInjectError(1, @"KRW is not ready");
-        return NO;
-    }
     TCProcessInfo *proc = [TCProcess.shared processNamed:name];
     if (!proc || ![TCProcess.shared isAllowedTarget:proc]) {
         TCTweakCoreWatcherLog([NSString stringWithFormat:
@@ -306,6 +301,22 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
             @"tracer %@ is not an allowed mobile process", name]);
         return NO;
     }
+    return [self runPtraceProbeWithProc:proc logBlock:logBlock error:error];
+}
+
+- (BOOL)runPtraceProbeWithProc:(TCProcessInfo *)proc
+                      logBlock:(void (^ _Nullable)(NSString *line))logBlock
+                         error:(NSError **)error {
+    TCKernel *kernel = TCKernel.shared;
+    if (!kernel.ready) {
+        if (error) *error = TCInjectError(1, @"KRW is not ready");
+        return NO;
+    }
+    if (!proc || !proc.procAddress || proc.pid <= 1) {
+        if (error) *error = TCInjectError(2, @"tracer process unavailable");
+        return NO;
+    }
+    NSString *name = proc.name;
     pid_t pid = proc.pid;
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"TRACEPROBE candidate %@ pid=%d uid=%u proc=0x%llx",

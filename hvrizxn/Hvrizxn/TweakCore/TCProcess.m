@@ -163,6 +163,14 @@ static uint32_t TCProcPIDHash(uint32_t pid) {
 }
 
 - (NSArray<TCProcessInfo *> *)mobileProcesses {
+    return [self walkProcessesAllowedOnly:YES];
+}
+
+- (NSArray<TCProcessInfo *> *)allProcesses {
+    return [self walkProcessesAllowedOnly:NO];
+}
+
+- (NSArray<TCProcessInfo *> *)walkProcessesAllowedOnly:(BOOL)allowedOnly {
     NSMutableArray<TCProcessInfo *> *out = [NSMutableArray array];
     TCKernel *kernel = TCKernel.shared;
     const KRWDuoRemoteCallOffsets *o = [self offsets];
@@ -198,7 +206,11 @@ static uint32_t TCProcPIDHash(uint32_t pid) {
                     @"TCProcess SpringBoard pid=%u proc=0x%llx uid=%u allowed=%d",
                     pid, proc, (unsigned)info.uid, allowed]);
             }
-            if (allowed) [out addObject:info];
+            if (allowedOnly) {
+                if (allowed) [out addObject:info];
+            } else {
+                [out addObject:info];
+            }
         }
         uint64_t next = 0;
         if (!TCProcRead(kernel, proc + o->proc_list_next,
