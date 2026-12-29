@@ -4262,23 +4262,61 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
                     BOOL fmProtOK = krw_duo_general_call_name("mprotect",
                         fmProtArgs, &fmProtRet, &fmProtErr);
                     EPLogMsgbufDelta(kernel, mbProt, @"FILEMAP_MPROTECT_RX");
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"FILEMAP mprotectRX callOK=%d ret=0x%x err=%@",
-                        fmProtOK, (uint32_t)fmProtRet,
-                        fmProtErr.localizedDescription ?: @"none"]);
-                    (void)fmProtErr;
-                    if (fmProtOK && (uint32_t)fmProtRet == 0) {
-                    uint64_t fmMarker = fmAddr + funcOff;
-                    uint64_t fmRet = 0;
-                    EPMsgbuf mbCall = EPMsgbufSnapshot(kernel);
-                    BOOL fmCallOK = krw_duo_general_call_address(fmMarker,
-                        NULL, &fmRet, &fmErr);
-                    EPLogMsgbufDelta(kernel, mbCall, @"FILEMAP_CALL");
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"FILEMAP call addr=0x%llx callOK=%d ret=0x%llx err=%@",
-                        (unsigned long long)fmMarker, fmCallOK,
-                        (unsigned long long)fmRet,
-                        fmErr.localizedDescription ?: @"none"]);
+                    {
+                        uint64_t ze[8] = {0};
+                        uint64_t ep = 0;
+                        NSError *ee = nil;
+                        int ev = -999;
+                        if (krw_duo_general_call_name("__error", ze, &ep, &ee) &&
+                            ep) (void)krw_duo_general_read(ep, &ev, 4, &ee);
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"FILEMAP mprotectRX callOK=%d ret=0x%x errno=%d err=%@",
+                            fmProtOK, (uint32_t)fmProtRet, ev,
+                            fmProtErr.localizedDescription ?: @"none"]);
+                    }
+                    BOOL fmCanExec = fmProtOK && (uint32_t)fmProtRet == 0;
+                    if (!fmCanExec) {
+                        /* Bypass mac_proc_check_mprotect: call the Mach trap
+                         * mach_vm_protect directly with our own task port. */
+                        uint64_t tstArgs[8] = {0};
+                        uint64_t selfPort = 0;
+                        NSError *tstErr = nil;
+                        BOOL tstOK = krw_duo_general_call_name("task_self_trap",
+                            tstArgs, &selfPort, &tstErr);
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"FILEMAP task_self_trap ok=%d port=0x%llx err=%@",
+                            tstOK, (unsigned long long)selfPort,
+                            tstErr.localizedDescription ?: @"none"]);
+                        if (tstOK && selfPort) {
+                            uint64_t mvArgs[8] = {selfPort,
+                                fmAddr, 0x8000, 0 /* set_max */,
+                                5 /* R|X */, 0, 0, 0};
+                            uint64_t mvRet = ~0ULL;
+                            NSError *mvErr = nil;
+                            EPMsgbuf mbMv = EPMsgbufSnapshot(kernel);
+                            BOOL mvOK = krw_duo_general_call_name(
+                                "mach_vm_protect", mvArgs, &mvRet, &mvErr);
+                            EPLogMsgbufDelta(kernel, mbMv,
+                                             @"FILEMAP_MVMPROTECT_RX");
+                            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                                @"FILEMAP mach_vm_protect callOK=%d ret=0x%x err=%@",
+                                mvOK, (uint32_t)mvRet,
+                                mvErr.localizedDescription ?: @"none"]);
+                            fmCanExec = mvOK && (uint32_t)mvRet == 0;
+                        }
+                    }
+                    if (fmCanExec) {
+                        uint64_t fmMarker = fmAddr + funcOff;
+                        uint64_t fmRet = 0;
+                        EPMsgbuf mbCall = EPMsgbufSnapshot(kernel);
+                        BOOL fmCallOK = krw_duo_general_call_address(fmMarker,
+                            NULL, &fmRet, &fmErr);
+                        EPLogMsgbufDelta(kernel, mbCall, @"FILEMAP_CALL");
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"FILEMAP call addr=0x%llx callOK=%d ret=0x%llx err=%@",
+                            (unsigned long long)fmMarker, fmCallOK,
+                            (unsigned long long)fmRet,
+                            fmErr.localizedDescription ?: @"none"]);
                     }
                 }
             }
