@@ -1607,25 +1607,61 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                     uint64_t mainThr = 0;
                     int readbackOK = 0;
                     uint64_t myUth = myThr + duoOff->thread_size;
-                    int uthCount = 0, helperInList = 0;
-                    uint64_t firstUth = 0;
-                    int stopSet = 0;
+                    uint64_t thrList[16] = {0};
+                    uint64_t uthList[16] = {0};
+                    int thrCount = 0, helperInThr = 0, stopSet = 0;
                     if (found) {
-                        /* Walk proc->p_uthlist directly; mask uu_sigmask at
-                         * uth+sigMaskOff for every uthread except ours. */
-                        uint64_t head = selfInfo.procAddress +
-                            duoOff->proc_uthlist;
-                        uint64_t raw = 0;
-                        (void)EPRead(kernel, head, &raw, 8);
-                        for (int i = 0; i < 32 && raw; ++i) {
-                            uint64_t uth = EPNormalizePointer(raw);
-                            if (!EPIsKernelPointer(uth)) break;
-                            if (i == 0) firstUth = uth;
-                            uint64_t maskAddr = uth + sigMaskOff;
+                        uint64_t listHead = helperTask + duoOff->task_threads;
+                        uint64_t scan = 0;
+                        (void)EPRead(kernel, listHead, &scan, 8);
+                        for (int i = 0; i < 16 && scan; ++i) {
+                            uint64_t thr = EPNormalizePointer(scan);
+                            if (!EPIsKernelPointer(thr)) break;
+                            thrList[thrCount] = thr;
+                            uthList[thrCount] = thr + duoOff->thread_size;
+                            if (thr == myThr) helperInThr = 1;
+                            thrCount++;
+                            uint64_t next = 0;
+                            if (!EPRead(kernel, thr +
+                                        duoOff->thread_task_threads,
+                                        &next, 8)) break;
+                            next = EPNormalizePointer(next);
+                            if (!next || next == thr || next == listHead)
+                                break;
+                            scan = next;
+                        }
+                        NSMutableString *scanSummary = [NSMutableString string];
+                        for (int i = 0; i < thrCount && i < 12; ++i) {
+                            [scanSummary appendFormat:@" %d:t=0x%llx u=0x%llx",
+                                i, (unsigned long long)thrList[i],
+                                (unsigned long long)uthList[i]];
+                        }
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"TCVMPROBE SELF helper thrCount=%d helperInThr=%d myThr=0x%llx:%@",
+                            thrCount, helperInThr,
+                            (unsigned long long)myThr, scanSummary]);
+                        /* Find which proc field holds a pointer to one of
+                         * these uthreads (p_uthlist head candidate). */
+                        for (uint32_t off = 0; off < 0x300; off += 8) {
+                            uint64_t raw = 0;
+                            if (!EPRead(kernel,
+                                    selfInfo.procAddress + off, &raw, 8))
+                                continue;
+                            uint64_t cand = EPNormalizePointer(raw);
+                            for (int i = 0; i < thrCount; ++i) {
+                                if (cand == uthList[i]) {
+                                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                                        @"TCVMPROBE SELF helper proc+0x%x -> uthList[%d] raw=0x%llx",
+                                        off, i, (unsigned long long)raw]);
+                                }
+                            }
+                        }
+                        for (int i = 0; i < thrCount; ++i) {
+                            uint64_t thr = thrList[i];
+                            uint64_t maskAddr = uthList[i] + sigMaskOff;
                             uint32_t mask = 0;
                             (void)EPRead(kernel, maskAddr, &mask, 4);
-                            BOOL isMe = (uth == myUth);
-                            if (isMe) helperInList = 1;
+                            BOOL isMe = (thr == myThr);
                             if (savedCount < 24) {
                                 savedAddrs[savedCount] = maskAddr;
                                 savedMasks[savedCount] = mask;
@@ -1639,13 +1675,6 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                                                           size:4];
                                 }
                             }
-                            uthCount++;
-                            uint64_t nextRaw = 0;
-                            (void)EPRead(kernel, uth + duoOff->uthread_list,
-                                         &nextRaw, 8);
-                            uint64_t next = EPNormalizePointer(nextRaw);
-                            if (!next || next == uth || next == head) break;
-                            raw = next;
                         }
                     }
                     for (int i = 0; i < savedCount; ++i) {
@@ -1657,11 +1686,8 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                     free(snapB);
                     free(snapU);
                     TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"TCVMPROBE SELF helper masksSet=%d readbackOK=%d stopSet=%d uthCount=%d helperInList=%d firstUth=0x%llx mainUth=0x%llx myUth=0x%llx calling ptrace now",
-                        savedCount, readbackOK, stopSet, uthCount,
-                        helperInList, (unsigned long long)firstUth,
-                        (unsigned long long)(mainThr ? mainThr +
-                            duoOff->thread_size : 0),
+                        @"TCVMPROBE SELF helper masksSet=%d readbackOK=%d stopSet=%d helperInThr=%d myUth=0x%llx calling ptrace now",
+                        savedCount, readbackOK, stopSet, helperInThr,
                         (unsigned long long)myUth]);
                     errno = 0;
                     int r = ptrace(14 /* PT_ATTACHEXC */, getpid(), NULL, 0);
