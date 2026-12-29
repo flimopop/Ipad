@@ -275,7 +275,6 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"TCSBX grant result=%d", sbxOK]);
         }
-        TCStartReconAgent();
         BOOL selfProbeOK = NO;
         {
             NSString *selfProbeSummary = nil;
@@ -383,6 +382,7 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 selfProbe2OK ? (selfProbe2Summary ?: @"") :
                     (selfProbe2Error.localizedDescription ?: @"unknown")]);
         }
+        TCStartReconAgent();
         return [NSString stringWithFormat:@"OK slide=0x%llx base=0x%llx",
             k.kernelSlide, k.kernelBase];
     }
