@@ -1110,6 +1110,11 @@ static BOOL EPKernelLeafInfo(TCKernel *kernel, uint64_t kva,
     return NO;
 }
 
+BOOL EPKernelLeafInfoPublic(TCKernel *kernel, uint64_t kva,
+                            uint64_t *pteOut) {
+    return EPKernelLeafInfo(kernel, kva, pteOut);
+}
+
 /* Dump proc_ro fields and inspect the per-process syscall filter mask.
  * systemcalls.c skips mac_proc_check_syscall_unix() for syscalls whose bit is
  * set in proc_ro->syscall_filter_mask (or when the mask pointer is NULL).

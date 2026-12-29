@@ -11,6 +11,11 @@ extern char **environ;
 
 static char gHookRoot[PATH_MAX];
 
+__attribute__((visibility("default"))) int TCHookLoadedFlag = 0;
+__attribute__((visibility("default"))) int TCHookProbeMarker(void) {
+    return 0x5151;
+}
+
 static void TCHookRootInit(void) {
     if (gHookRoot[0]) return;
     const char *env = getenv("TWEAKCORE_ROOT");
@@ -144,6 +149,7 @@ __attribute__((used)) static struct {
 };
 
 __attribute__((constructor)) static void TCHookInit(void) {
+    TCHookLoadedFlag = 0x600D;
     TCHookRootInit();
     NSString *executable = [NSProcessInfo.processInfo.arguments firstObject]
         ?: @"";

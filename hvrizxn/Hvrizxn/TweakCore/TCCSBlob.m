@@ -1,4 +1,5 @@
 #import "TCCSBlob.h"
+#import "TCExecProbe.h"
 #import "TCKernel.h"
 #import "TCProcess.h"
 #import "TCWatcher.h"
@@ -704,6 +705,24 @@ BOOL TCCSBlobPrepareFakePlatformForDylib(NSString *path,
                real[0], real[1], real[2], real[3],
                check[0], check[1], check[2], check[3]);
         return TCSFail(error, 20, @"aperture content mismatch");
+    }
+
+    /* Safety gate: confirm the physmap aperture PTE for the RO-zone page is
+     * actually EL1-writable (AP[2] clear). Writing a read-only aperture alias
+     * panics the kernel ("Unexpected fault in kernel physical aperture"). */
+    {
+        uint64_t aliasPTE = 0;
+        BOOL aliasPTEOK = EPKernelLeafInfoPublic(
+            kernel, aperture & ~0x3fffULL, &aliasPTE);
+        BOOL aliasWritable = aliasPTEOK && ((aliasPTE >> 7) & 1) == 0;
+        TCSLog(@"CSBLOB alias PTE=0x%llx ok=%d writable=%d aperture=0x%llx",
+               (unsigned long long)aliasPTE, aliasPTEOK, aliasWritable,
+               (unsigned long long)aperture);
+        if (!aliasWritable) {
+            return TCSFail(error, 23, [NSString stringWithFormat:
+                @"cs_blob aperture PTE is read-only (pte=0x%llx ok=%d)",
+                (unsigned long long)aliasPTE, aliasPTEOK]);
+        }
     }
 
     uint64_t platformAddr = aperture + TCSCsBlobPlatformFlagsOffset;

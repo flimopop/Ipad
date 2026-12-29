@@ -32,6 +32,10 @@ FOUNDATION_EXPORT BOOL EPReadProcTXMAllows(TCKernel *kernel,
                                             uint64_t procAddress,
                                             uint64_t *allowsOut);
 
+/* Kernel pmap leaf/block PTE for a kernel VA. Bit 7 is AP[2] (1 = RO). */
+FOUNDATION_EXPORT BOOL EPKernelLeafInfoPublic(TCKernel *kernel, uint64_t kva,
+                                               uint64_t *pteOut);
+
 /* Temporary SpringBoard p_proc_ro forgery (syscall_filter_mask=NULL) used to
  * let SpringBoard call ptrace without the protobox syscall allowlist. */
 FOUNDATION_EXPORT BOOL EPIsSpringBoardProcROForged(void);

@@ -114,6 +114,17 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
             @"dylib not found: %@", path]);
         return NO;
     }
+    {
+        // Diagnostic: same-team dev-signed dylib should load into our own
+        // process even without any kernel patch.
+        dlerror();
+        void *selfHandle = dlopen(path.UTF8String, RTLD_NOW);
+        const char *selfDlErr = dlerror();
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"SELF dlopen %@ handle=%p err=%@",
+            path.lastPathComponent, selfHandle,
+            selfDlErr ? [NSString stringWithUTF8String:selfDlErr] : @"none"]);
+    }
     TCSetDuoInjectionTarget(pid, proc.name.UTF8String);
     if (!krw_duo_remotecall_milestone_is_supported()) {
         if (error) *error = TCInjectError(4, @"target has no valid TweakCore executor profile");
@@ -125,8 +136,18 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
         return NO;
     }
 
-    // The cs_blob RO page's physmap alias is read-only on this build, so the
-    // AMFI LV bypass is being rebuilt around in-process execution instead.
+    // AMFI LV bypass: flip the dylib cs_blob's platform flag through its
+    // physmap alias so the platform target accepts the dev-signed dylib.
+    // TCCSBlobPrepareFakePlatformForDylib refuses to write if the aperture PTE
+    // is read-only. Restored after the remote dlopen attempt.
+    NSString *csSummary = nil;
+    NSError *csError = nil;
+    BOOL csPrepared = TCCSBlobPrepareFakePlatformForDylib(path, &csSummary,
+                                                          &csError);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"CSBLOB prepare %@: %@", csPrepared ? @"OK" : @"FAILED",
+        csPrepared ? (csSummary ?: @"") :
+            (csError.localizedDescription ?: @"unknown")]);
 
     // The worker server is one-shot by design; give each injection its own
     // authenticated foreground worker thread.
@@ -139,11 +160,13 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
     RCDuoWorkerIO io = {.fd = -1};
     NSError *operationError = nil;
     if (!RCDuoWorkerIOConnect(&io, NULL, &operationError)) {
+        if (csPrepared) TCCSBlobRestore();
         if (error) *error = operationError;
         return NO;
     }
     if (!krw_duo_attach_worker_io(&io, &operationError)) {
         RCDuoWorkerIOClose(&io);
+        if (csPrepared) TCCSBlobRestore();
         if (error) *error = operationError;
         return NO;
     }
@@ -158,7 +181,8 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
             NSString *handoffError = krw_last_error() ?: @"unknown";
             krw_duo_detach_worker_io();
             RCDuoWorkerIOClose(&io);
-                if (error) *error = TCInjectError(8, [NSString stringWithFormat:
+            if (csPrepared) TCCSBlobRestore();
+            if (error) *error = TCInjectError(8, [NSString stringWithFormat:
                 @"could not hand the bulk session to the Duo worker: %@",
                 handoffError]);
             return NO;
@@ -184,32 +208,13 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
         krw_duo_detach_worker_io();
         RCDuoWorkerIOClose(&io);
         TCRestoreKernelBulkSession(handedBulkToDuo);
+        if (csPrepared) TCCSBlobRestore();
         if (error) *error = startError ?: TCInjectError(5, @"target executor session failed");
         return NO;
     }
 
-    // Proof of in-process code execution without AMFI LV: turn a fresh
-    // anonymous mapping into an XNU_USER_DEBUG executable page through its
-    // writable vm_map_entry flags, then call a tiny payload.
-    NSString *vmProbeSummary = nil;
-    NSError *vmProbeError = nil;
-    BOOL vmProbeOK = TCExecProbeRemote(proc.procAddress, getpid(),
-                                       &vmProbeSummary, &vmProbeError);
-    TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"TCVMPROBE REMOTE %@: %@", vmProbeOK ? @"PASS" : @"FAIL",
-        vmProbeOK ? (vmProbeSummary ?: @"") :
-            (vmProbeError.localizedDescription ?: @"unknown")]);
-
     BOOL ok = NO;
-    /* If the exec probe failed, only continue when the target survived the
-     * fault (CS_KILL cleared by cs_allow_invalid); otherwise it is being torn
-     * down and more remote calls against it could hit freed kernel objects. */
-    BOOL probeTargetAlive = [TCProcess.shared processForPID:pid] != nil;
-    if (!vmProbeOK) {
-        TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"Probe failed; target pid=%d alive=%d", pid, probeTargetAlive]);
-    }
-    if (vmProbeOK) {
+    {
     size_t length = strlen(path.UTF8String) + 1;
     uint64_t mallocArgs[8] = {length, 0, 0, 0, 0, 0, 0, 0};
     uint64_t remoteString = 0;
@@ -264,6 +269,72 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
                 if (!operationError)
                     operationError = TCInjectError(6, detail);
             }
+            if (ok) {
+                const char *flagName = "TCHookLoadedFlag";
+                uint64_t nameLen = strlen(flagName) + 1;
+                uint64_t nameArgs[8] = {nameLen, 0, 0, 0, 0, 0, 0, 0};
+                uint64_t namePtr = 0;
+                NSError *markerError = nil;
+                if (krw_duo_general_call_name("malloc", nameArgs, &namePtr,
+                                              &markerError) && namePtr &&
+                    krw_duo_general_write(namePtr, flagName, nameLen,
+                                          &markerError)) {
+                    uint64_t dlsymArgs[8] = {handle, namePtr, 0, 0, 0, 0, 0, 0};
+                    uint64_t sym = 0;
+                    if (krw_duo_general_call_name("dlsym", dlsymArgs, &sym,
+                                                  &markerError) && sym) {
+                        int32_t flagVal = -1;
+                        BOOL flagRead = krw_duo_general_read(sym, &flagVal,
+                            sizeof(flagVal), &markerError);
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"HOOK TCHookLoadedFlag=0x%x read=%d addr=0x%llx",
+                            flagVal, flagRead, (unsigned long long)sym]);
+                    } else {
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"HOOK dlsym(flag) failed err=%@",
+                            markerError.localizedDescription ?: @"none"]);
+                    }
+                    const char *markerName = "TCHookProbeMarker";
+                    uint64_t markerLen = strlen(markerName) + 1;
+                    uint64_t markerPtr = 0;
+                    uint64_t markerAlloc[8] = {markerLen, 0, 0, 0, 0, 0, 0, 0};
+                    if (krw_duo_general_call_name("malloc", markerAlloc,
+                                                  &markerPtr, &markerError) &&
+                        markerPtr &&
+                        krw_duo_general_write(markerPtr, markerName, markerLen,
+                                              &markerError)) {
+                        uint64_t dlsymArgs2[8] = {handle, markerPtr, 0, 0, 0, 0, 0, 0};
+                        uint64_t fnAddr = 0;
+                        if (krw_duo_general_call_name("dlsym", dlsymArgs2,
+                                                      &fnAddr, &markerError) &&
+                            fnAddr) {
+                            uint64_t callAddr = fnAddr & 0x0000ffffffffffffULL;
+                            uint64_t markerRet = 0;
+                            if (krw_duo_general_call_address(callAddr, NULL,
+                                                             &markerRet,
+                                                             &markerError)) {
+                                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                                    @"HOOK marker call addr=0x%llx raw=0x%llx result=0x%llx",
+                                    (unsigned long long)callAddr,
+                                    (unsigned long long)fnAddr,
+                                    (unsigned long long)markerRet]);
+                            } else {
+                                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                                    @"HOOK marker call failed err=%@",
+                                    markerError.localizedDescription ?: @"none"]);
+                            }
+                        } else {
+                            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                                @"HOOK dlsym(marker) failed err=%@",
+                                markerError.localizedDescription ?: @"none"]);
+                        }
+                    }
+                } else {
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"HOOK marker name setup failed err=%@",
+                        markerError.localizedDescription ?: @"none"]);
+                }
+            }
         }
     }
     }
@@ -275,6 +346,7 @@ static void TCRestoreKernelBulkSession(BOOL handedBulkToDuo) {
         RCDuoWorkerIOClose(&io);
     }
     TCRestoreKernelBulkSession(handedBulkToDuo);
+    if (csPrepared) TCCSBlobRestore();
     if (!ok) {
         NSString *failure = operationError.localizedDescription ?: @"injection failed";
         TCTweakCoreWatcherLog([NSString stringWithFormat:
