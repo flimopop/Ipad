@@ -2984,10 +2984,14 @@ static void *EPSBLockHelper(void *arg) {
                 unsigned hits = 0;
                 const uint64_t *words = (const uint64_t *)buf;
                 for (size_t i = 0; i < 0x4000 / 8; ++i) {
-                    uint64_t v = words[i];
+                    uint64_t vRaw = words[i];
+                    uint64_t v = EPNormalizePointer(vRaw);
                     int which = -1;
                     for (int j = 0; j < 4; ++j) {
-                        if (v == cands[j]) { which = j; break; }
+                        if (v == EPNormalizePointer(cands[j])) {
+                            which = j;
+                            break;
+                        }
                     }
                     if (which < 0) continue;
                     hits++;
@@ -3002,9 +3006,9 @@ static void *EPSBLockHelper(void *arg) {
                             d * 8, (unsigned long long)words[idx]];
                     }
                     TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"EPSBLOCK hit idx=%d lr=0x%llx slot=0x%llx "
+                        @"EPSBLOCK hit idx=%d lrRaw=0x%llx lr=0x%llx slot=0x%llx "
                         @"soff=0x%zx spDelta=%lld %%sp=0x%llx",
-                        which, (unsigned long long)v,
+                        which, (unsigned long long)vRaw, (unsigned long long)v,
                         (unsigned long long)slot, i * 8,
                         (long long)(slot - ksp),
                         (unsigned long long)(slot & 0x3fffULL)]);
