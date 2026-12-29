@@ -1605,52 +1605,64 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                     uint32_t expectMasks[24] = {0};
                     int savedCount = 0;
                     uint64_t mainThr = 0;
+                    int readbackOK = 0;
+                    uint64_t myUth = myThr + duoOff->thread_size;
+                    int uthCount = 0, helperInList = 0;
+                    uint64_t firstUth = 0;
+                    int stopSet = 0;
                     if (found) {
-                        uint64_t listHead = helperTask + duoOff->task_threads;
-                        uint64_t scan = 0;
-                        (void)EPRead(kernel, listHead, &scan, 8);
-                        for (int i = 0; i < 24 && scan; ++i) {
-                            uint64_t thr = EPNormalizePointer(scan);
-                            if (!EPIsKernelPointer(thr)) break;
-                            if (i == 0) mainThr = thr;
-                            uint64_t uth = thr + duoOff->thread_size;
+                        /* Walk proc->p_uthlist directly; mask uu_sigmask at
+                         * uth+sigMaskOff for every uthread except ours. */
+                        uint64_t head = selfInfo.procAddress +
+                            duoOff->proc_uthlist;
+                        uint64_t raw = 0;
+                        (void)EPRead(kernel, head, &raw, 8);
+                        for (int i = 0; i < 32 && raw; ++i) {
+                            uint64_t uth = EPNormalizePointer(raw);
+                            if (!EPIsKernelPointer(uth)) break;
+                            if (i == 0) firstUth = uth;
                             uint64_t maskAddr = uth + sigMaskOff;
                             uint32_t mask = 0;
                             (void)EPRead(kernel, maskAddr, &mask, 4);
-                            BOOL isMe = (thr == myThr);
-                            savedAddrs[savedCount] = maskAddr;
-                            savedMasks[savedCount] = mask;
-                            uint32_t nm = isMe ? (mask & ~stopBit)
-                                               : (mask | stopBit);
-                            expectMasks[savedCount] = nm;
-                            savedCount++;
-                            if (nm != mask) {
-                                (void)[kernel writeBuffer:maskAddr
-                                                     input:&nm size:4];
+                            BOOL isMe = (uth == myUth);
+                            if (isMe) helperInList = 1;
+                            if (savedCount < 24) {
+                                savedAddrs[savedCount] = maskAddr;
+                                savedMasks[savedCount] = mask;
+                                uint32_t nm = isMe ? (mask & ~stopBit)
+                                                   : (mask | stopBit);
+                                expectMasks[savedCount] = nm;
+                                savedCount++;
+                                if (nm != mask) {
+                                    (void)[kernel writeBuffer:maskAddr
+                                                         input:&nm
+                                                          size:4];
+                                }
                             }
-                            uint64_t next = 0;
-                            if (!EPRead(kernel, thr +
-                                        duoOff->thread_task_threads,
-                                        &next, 8)) break;
-                            next = EPNormalizePointer(next);
-                            if (!next || next == thr || next == listHead)
-                                break;
-                            scan = next;
+                            uthCount++;
+                            uint64_t nextRaw = 0;
+                            (void)EPRead(kernel, uth + duoOff->uthread_list,
+                                         &nextRaw, 8);
+                            uint64_t next = EPNormalizePointer(nextRaw);
+                            if (!next || next == uth || next == head) break;
+                            raw = next;
                         }
                     }
-                    int readbackOK = 0;
                     for (int i = 0; i < savedCount; ++i) {
                         uint32_t back = 0;
                         (void)EPRead(kernel, savedAddrs[i], &back, 4);
                         if (back == expectMasks[i]) readbackOK++;
+                        if (back & stopBit) stopSet++;
                     }
                     free(snapB);
                     free(snapU);
                     TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"TCVMPROBE SELF helper masksSet=%d readbackOK=%d mainThr=0x%llx myThr=0x%llx calling ptrace now",
-                        savedCount, readbackOK,
-                        (unsigned long long)mainThr,
-                        (unsigned long long)myThr]);
+                        @"TCVMPROBE SELF helper masksSet=%d readbackOK=%d stopSet=%d uthCount=%d helperInList=%d firstUth=0x%llx mainUth=0x%llx myUth=0x%llx calling ptrace now",
+                        savedCount, readbackOK, stopSet, uthCount,
+                        helperInList, (unsigned long long)firstUth,
+                        (unsigned long long)(mainThr ? mainThr +
+                            duoOff->thread_size : 0),
+                        (unsigned long long)myUth]);
                     errno = 0;
                     int r = ptrace(14 /* PT_ATTACHEXC */, getpid(), NULL, 0);
                     int e = errno;
