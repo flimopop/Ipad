@@ -1524,47 +1524,36 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                 dispatch_async(dispatch_get_global_queue(
                     QOS_CLASS_USER_INITIATED, 0), ^{
                     uint64_t myCtid = 0;
-                    (void)pthread_threadid_np(NULL, &myCtid);
+                    (void)pthread_threadid_np(pthread_self(), &myCtid);
                     const uint32_t stopBit = 0x10000u;
                     const uint32_t usr1Bit = 0x20000000u;
+                    const uint32_t winStart = 0xe0u;
+                    const int winWords = 28; /* 0xe0..0x14c */
                     sigset_t blockUsr1;
                     sigemptyset(&blockUsr1);
                     sigaddset(&blockUsr1, SIGUSR1);
                     (void)pthread_sigmask(SIG_BLOCK, &blockUsr1, NULL);
                     usleep(300000);
                     uint64_t listHead = helperTask + duoOff->task_threads;
+                    uint64_t thrAddrs[64] = {0};
+                    uint64_t uthAddrs[64] = {0};
+                    uint32_t snapB[64][28];
+                    uint32_t snapU[64][28];
+                    memset(snapB, 0, sizeof(snapB));
+                    memset(snapU, 0, sizeof(snapU));
+                    int nThreads = 0;
                     uint64_t scan = 0;
                     (void)EPRead(kernel, listHead, &scan, 8);
-                    uint64_t savedAddrs[96] = {0};
-                    uint32_t savedMasks[96] = {0};
-                    int savedCount = 0;
-                    uint64_t helperThr = 0;
-                    NSMutableString *scanLog = [NSMutableString string];
-                    for (int i = 0; i < 96 && scan; ++i) {
+                    for (int i = 0; i < 64 && scan; ++i) {
                         uint64_t thr = EPNormalizePointer(scan);
                         if (!EPIsKernelPointer(thr)) break;
-                        uint32_t ctid = 0;
-                        (void)EPRead(kernel, thr + duoOff->thread_ctid,
-                                     &ctid, 4);
                         uint64_t uth = thr + duoOff->thread_size;
-                        uint64_t maskAddr = uth + duoOff->uthread_sigmask;
-                        uint32_t mask = 0;
-                        (void)EPRead(kernel, maskAddr, &mask, 4);
-                        [scanLog appendFormat:@" [%d]thr=0x%llx c=0x%x m=0x%x",
-                            i, (unsigned long long)thr, ctid, mask];
-                        BOOL isMe = (mask & usr1Bit) != 0;
-                        if (isMe && !helperThr) helperThr = thr;
-                        if (savedCount < 96) {
-                            savedAddrs[savedCount] = maskAddr;
-                            savedMasks[savedCount] = mask;
-                            savedCount++;
-                        }
-                        uint32_t nm = isMe ? (mask & ~stopBit)
-                                           : (mask | stopBit);
-                        if (nm != mask) {
-                            (void)[kernel writeBuffer:maskAddr
-                                                 input:&nm size:4];
-                        }
+                        thrAddrs[nThreads] = thr;
+                        uthAddrs[nThreads] = uth;
+                        (void)EPRead(kernel, uth + winStart,
+                                     snapB[nThreads],
+                                     (size_t)winWords * 4);
+                        nThreads++;
                         uint64_t next = 0;
                         if (!EPRead(kernel, thr +
                                     duoOff->thread_task_threads,
@@ -1573,10 +1562,68 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                         if (!next || next == thr || next == listHead) break;
                         scan = next;
                     }
+                    (void)pthread_sigmask(SIG_UNBLOCK, &blockUsr1, NULL);
+                    usleep(30000);
+                    for (int i = 0; i < nThreads; ++i) {
+                        (void)EPRead(kernel, uthAddrs[i] + winStart,
+                                     snapU[i], (size_t)winWords * 4);
+                    }
+                    int sigMaskWord = -1;
+                    int helperIdx = -1;
+                    for (int w = 0; w < winWords; ++w) {
+                        int onesB = 0, onesU = 0, idxB = -1;
+                        for (int i = 0; i < nThreads; ++i) {
+                            if (snapB[i][w] & usr1Bit) { onesB++; idxB = i; }
+                            if (snapU[i][w] & usr1Bit) { onesU++; }
+                        }
+                        if (onesB == 1 && onesU == 0) {
+                            sigMaskWord = w;
+                            helperIdx = idxB;
+                            break;
+                        }
+                    }
+                    uint32_t sigMaskOff = sigMaskWord >= 0 ?
+                        winStart + (uint32_t)sigMaskWord * 4u : 0;
                     TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"TCVMPROBE SELF helper ctid=0x%llx found=%d threads=%d masksSet calling ptrace now:%@",
-                        (unsigned long long)myCtid, helperThr != 0,
-                        savedCount, scanLog]);
+                        @"TCVMPROBE SELF helper scan ctid=0x%llx threads=%d found=%d sigmaskOff=0x%x helperIdx=%d",
+                        (unsigned long long)myCtid, nThreads,
+                        sigMaskWord >= 0, sigMaskOff, helperIdx]);
+                    uint64_t savedAddrs[64] = {0};
+                    uint32_t savedMasks[64] = {0};
+                    int savedCount = 0;
+                    uint64_t helperThr = 0;
+                    if (sigMaskWord >= 0 && helperIdx >= 0) {
+                        helperThr = thrAddrs[helperIdx];
+                        for (int i = 0; i < nThreads; ++i) {
+                            uint64_t maskAddr = uthAddrs[i] + sigMaskOff;
+                            uint32_t mask = snapU[i][sigMaskWord];
+                            savedAddrs[savedCount] = maskAddr;
+                            savedMasks[savedCount] = mask;
+                            savedCount++;
+                            uint32_t nm = (i == helperIdx)
+                                ? (mask & ~stopBit)
+                                : (mask | stopBit);
+                            if (nm != mask) {
+                                (void)[kernel writeBuffer:maskAddr
+                                                     input:&nm size:4];
+                            }
+                        }
+                    } else {
+                        NSMutableString *hex = [NSMutableString string];
+                        for (int i = 0; i < nThreads && i < 3; ++i) {
+                            [hex appendFormat:@" t%d:", i];
+                            for (int w = 0; w < winWords; ++w) {
+                                if (snapB[i][w])
+                                    [hex appendFormat:@" b+0x%x=0x%x",
+                                        winStart + w * 4, snapB[i][w]];
+                            }
+                        }
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"TCVMPROBE SELF helper window no sigmask match:%@", hex]);
+                    }
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"TCVMPROBE SELF helper masksSet=%d calling ptrace now",
+                        savedCount]);
                     errno = 0;
                     int r = ptrace(14 /* PT_ATTACHEXC */, getpid(), NULL, 0);
                     int e = errno;
@@ -1599,7 +1646,6 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                         (void)[kernel writeBuffer:savedAddrs[i]
                                              input:&m size:4];
                     }
-                    (void)pthread_sigmask(SIG_UNBLOCK, &blockUsr1, NULL);
                     TCTweakCoreWatcherLog(
                         @"TCVMPROBE SELF helper masks restored");
                 });
