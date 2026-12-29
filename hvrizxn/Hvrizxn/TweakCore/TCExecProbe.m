@@ -2941,102 +2941,112 @@ static BOOL gEPSBLockThreadStarted = NO;
 static void *EPSBLockHelper(void *arg) {
     EPSBLockCtx *ctx = (EPSBLockCtx *)arg;
     TCKernel *kernel = TCKernel.shared;
-    usleep(450000);
-    uint64_t ksRaw = 0, kspRaw = 0;
-    if (!EPRead(kernel, ctx->targetThread + 0x150, &ksRaw, 8)) {
-        TCTweakCoreWatcherLog(@"EPSBLOCK kstack unreadable");
-        goto unlock;
-    }
-    uint64_t kstack = EPNormalizePointer(ksRaw);
-    TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"EPSBLOCK thread=0x%llx kstackRaw=0x%llx norm=0x%llx",
-        (unsigned long long)ctx->targetThread,
-        (unsigned long long)ksRaw, (unsigned long long)kstack]);
-    if (!EPIsKernelPointer(kstack) ||
-        !EPRead(kernel, kstack + 0x60, &kspRaw, 8)) {
-        TCTweakCoreWatcherLog(@"EPSBLOCK kernelSP unreadable");
-        goto unlock;
-    }
-    uint64_t ksp = EPNormalizePointer(kspRaw);
-    TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"EPSBLOCK kspRaw=0x%llx norm=0x%llx",
-        (unsigned long long)kspRaw, (unsigned long long)ksp]);
-    if (EPIsKernelPointer(ksp)) {
-        uint64_t base = ksp & ~0x3fffULL;
-        uint8_t *buf = malloc(0x4000);
-        if (buf) {
+    uint64_t cands[4] = {
+        0xfffffe000a856c48ULL + ctx->slide,
+        0xfffffe000a857e90ULL + ctx->slide,
+        0xfffffe000a86689cULL + ctx->slide,
+        0xfffffe000a86fdf4ULL + ctx->slide
+    };
+    BOOL patched = NO;
+    unsigned attempts = 0;
+    uint8_t *buf = malloc(0x4000);
+    if (buf) {
+        for (int attempt = 0; attempt < 400 && !patched; ++attempt) {
+            attempts++;
+            usleep(5000);
+            uint64_t ksRaw = 0, kspRaw = 0;
+            if (!EPRead(kernel, ctx->targetThread + 0x150, &ksRaw, 8)) continue;
+            uint64_t kstack = EPNormalizePointer(ksRaw);
+            if (!EPIsKernelPointer(kstack) ||
+                !EPRead(kernel, kstack + 0x60, &kspRaw, 8)) continue;
+            uint64_t ksp = EPNormalizePointer(kspRaw);
+            if (!EPIsKernelPointer(ksp)) continue;
+            uint64_t base = ksp & ~0x3fffULL;
             BOOL readOK = YES;
             for (size_t off = 0; off < 0x4000; off += 0x1000) {
                 if (!EPRead(kernel, base + off, buf + off, 0x1000)) {
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"EPSBLOCK stack read fail off=0x%zx", off]);
                     readOK = NO;
                     break;
                 }
             }
-            if (readOK) {
-                uint64_t cands[4] = {
-                    0xfffffe000a856c48ULL + ctx->slide,
-                    0xfffffe000a857e90ULL + ctx->slide,
-                    0xfffffe000a86689cULL + ctx->slide,
-                    0xfffffe000a86fdf4ULL + ctx->slide
-                };
-                unsigned hits = 0;
-                const uint64_t *words = (const uint64_t *)buf;
-                for (size_t i = 0; i < 0x4000 / 8; ++i) {
-                    uint64_t vRaw = words[i];
-                    uint64_t v = EPNormalizePointer(vRaw);
-                    int which = -1;
-                    for (int j = 0; j < 4; ++j) {
-                        if (v == EPNormalizePointer(cands[j])) {
-                            which = j;
-                            break;
-                        }
+            if (!readOK) continue;
+            const uint64_t *words = (const uint64_t *)buf;
+            uint64_t slot = 0;
+            uint64_t lrRaw = 0;
+            int which = -1;
+            for (size_t i = 0; i < 0x4000 / 8; ++i) {
+                uint64_t vRaw = words[i];
+                uint64_t v = EPNormalizePointer(vRaw);
+                int jhit = -1;
+                for (int j = 0; j < 4; ++j) {
+                    if (v == EPNormalizePointer(cands[j])) {
+                        jhit = j;
+                        break;
                     }
-                    if (which < 0) continue;
-                    hits++;
-                    uint64_t slot = base + (uint64_t)i * 8;
-                    NSMutableString *dump = [NSMutableString string];
-                    for (int d = -12; d <= 8; ++d) {
-                        ssize_t idx = (ssize_t)i + d;
-                        if (idx < 0 || idx >= (ssize_t)(0x4000 / 8)) continue;
-                        if (d == -12) [dump appendFormat:@"%@",
-                            d * 8 < 0 ? @"" : @"+"];
-                        [dump appendFormat:@"%+d:0x%016llx ",
-                            d * 8, (unsigned long long)words[idx]];
-                    }
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"EPSBLOCK hit idx=%d lrRaw=0x%llx lr=0x%llx slot=0x%llx "
-                        @"soff=0x%zx spDelta=%lld %%sp=0x%llx",
-                        which, (unsigned long long)vRaw, (unsigned long long)v,
-                        (unsigned long long)slot, i * 8,
-                        (long long)(slot - ksp),
-                        (unsigned long long)(slot & 0x3fffULL)]);
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"EPSBLOCK dump slot=0x%llx %@", slot, dump]);
                 }
-                if (hits == 0) {
-                    NSMutableString *snip = [NSMutableString string];
-                    size_t center = (size_t)((ksp - base) & ~7ULL);
-                    size_t start = center > 0x100 ? center - 0x100 : 0;
-                    for (size_t o = start; o + 8 <= center + 0x100 && o < 0x4000;
-                         o += 8) {
-                        [snip appendFormat:@"%+zd:0x%016llx ",
-                            (ssize_t)o - (ssize_t)center,
-                            (unsigned long long)*(uint64_t *)(buf + o)];
-                    }
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"EPSBLOCK nohit ksp=0x%llx snip=%@", ksp, snip]);
-                }
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"EPSBLOCK scan base=0x%llx kspOff=0x%llx hits=%u",
-                    (unsigned long long)base,
-                    (unsigned long long)(ksp - base), hits]);
+                if (jhit < 0) continue;
+                uint64_t s = base + (uint64_t)i * 8;
+                if (s <= ksp || s - ksp >= 0x3000) continue;
+                slot = s;
+                lrRaw = vRaw;
+                which = jhit;
+                break;
             }
-            free(buf);
+            if (!slot) continue;
+            /* Confirm the target is parked: kernel SP and the saved LR word
+             * must not move across a short interval. */
+            uint64_t lr1 = 0, lr2 = 0, kspRaw2 = 0;
+            (void)EPRead(kernel, slot, &lr1, 8);
+            usleep(15000);
+            (void)EPRead(kernel, kstack + 0x60, &kspRaw2, 8);
+            (void)EPRead(kernel, slot, &lr2, 8);
+            if (lr1 != lr2 || EPNormalizePointer(kspRaw2) != ksp) continue;
+            /* sb_event saved caller's x19 at slot-0x10 (args struct pointer).
+             * Caller's result qword is at caller_sp+0x18 = slot+0x20. */
+            uint64_t resultAddr = slot + 0x20;
+            uint64_t savedX19 = 0;
+            (void)EPRead(kernel, slot - 0x10, &savedX19, 8);
+            uint64_t argsPtr = EPNormalizePointer(savedX19);
+            uint64_t denyAddr = 0, denyBefore = 0, denyAfter = ~0ULL;
+            if (EPIsKernelPointer(argsPtr) && (argsPtr & 0x3fffULL) >= 0xb0) {
+                denyAddr = argsPtr + 0xa0;
+                (void)EPRead(kernel, denyAddr, &denyBefore, 4);
+            }
+            uint64_t resBefore = 0, resAfter = ~0ULL;
+            (void)EPRead(kernel, resultAddr, &resBefore, 8);
+            uint64_t zero = 0;
+            BOOL wroteRes = [kernel writeBuffer:resultAddr input:&zero size:8];
+            (void)EPRead(kernel, resultAddr, &resAfter, 8);
+            BOOL wroteDeny = NO;
+            if (denyAddr && (uint32_t)denyBefore != 0) {
+                uint32_t z32 = 0;
+                wroteDeny = [kernel writeBuffer:denyAddr input:&z32 size:4];
+                (void)EPRead(kernel, denyAddr, &denyAfter, 4);
+            } else {
+                denyAfter = denyBefore;
+            }
+            patched = YES;
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPSBLOCK hit attempt=%d idx=%d lrRaw=0x%llx lr=0x%llx "
+                @"slot=0x%llx ksp=0x%llx resultAddr=0x%llx resBefore=0x%llx "
+                @"resAfter=0x%llx wroteRes=%d args=0x%llx denyAddr=0x%llx "
+                @"denyBefore=0x%llx denyAfter=0x%llx wroteDeny=%d",
+                attempt + 1, which, (unsigned long long)lrRaw,
+                (unsigned long long)EPNormalizePointer(lrRaw),
+                (unsigned long long)slot, (unsigned long long)ksp,
+                (unsigned long long)resultAddr,
+                (unsigned long long)resBefore, (unsigned long long)resAfter,
+                wroteRes, (unsigned long long)argsPtr,
+                (unsigned long long)denyAddr,
+                (unsigned long long)denyBefore,
+                (unsigned long long)denyAfter, wroteDeny]);
         }
     }
-unlock:
+    if (buf) free(buf);
+    if (!patched) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPSBLOCK nohit attempts=%u", attempts]);
+    }
     {
         uint64_t zero = 0;
         (void)[kernel writeBuffer:ctx->msgAddr input:&zero size:8];
@@ -3045,8 +3055,8 @@ unlock:
         (void)[kernel writeBuffer:ctx->lockAddr + 8 input:&cleared size:4];
         uint32_t back = [kernel read32OrZero:ctx->lockAddr + 8];
         TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"EPSBLOCK unlock lw=0x%x -> 0x%x back=0x%x",
-            lw, cleared, back]);
+            @"EPSBLOCK unlock lw=0x%x -> 0x%x back=0x%x patched=%d",
+            lw, cleared, back, patched]);
     }
     return NULL;
 }
