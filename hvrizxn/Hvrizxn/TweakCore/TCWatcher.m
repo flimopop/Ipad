@@ -218,7 +218,8 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 selfProbeOK ? (selfProbeSummary ?: @"") :
                     (selfProbeError.localizedDescription ?: @"unknown")]);
         }
-        if (!selfProbeOK) {
+        static const BOOL kRunTracerProbesDiagnostic = NO;
+        if (!selfProbeOK && kRunTracerProbesDiagnostic) {
             NSArray<TCProcessInfo *> *tracers =
                 EPCollectAllMaskTracerCandidates(k);
             NSUInteger attempts = 0;

@@ -1329,6 +1329,228 @@ static void *EPExceptionWaiterThread(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    uint64_t pa;
+    uint64_t va;
+    uint32_t pages;
+} EPPhysRange;
+
+static int gEPPhysCount = 0;
+static EPPhysRange gEPPhys[16];
+static uint64_t gEPPhysSlide = 0;
+
+static void EPPhysLoad(TCKernel *kernel) {
+    if (gEPPhysCount > 0 && gEPPhysSlide == kernel.kernelSlide) return;
+    gEPPhysCount = 0;
+    gEPPhysSlide = kernel.kernelSlide;
+    uint64_t slide = kernel.kernelSlide;
+    uint8_t enabled = 0;
+    uint64_t countPtrRaw = 0, tablePtrRaw = 0;
+    if (!EPRead(kernel, 0xfffffe0007e9b4d8ULL + slide, &enabled, 1) ||
+        !EPRead(kernel, 0xfffffe0007e9b4e0ULL + slide, &countPtrRaw, 8) ||
+        !EPRead(kernel, 0xfffffe0007e9b4e8ULL + slide, &tablePtrRaw, 8) ||
+        !enabled) {
+        TCTweakCoreWatcherLog(@"EPTP ptov globals unreadable");
+        return;
+    }
+    uint64_t countPtr = EPNormalizePointer(countPtrRaw);
+    uint64_t tablePtr = EPNormalizePointer(tablePtrRaw);
+    if (!EPIsKernelPointer(countPtr) || !EPIsKernelPointer(tablePtr)) {
+        TCTweakCoreWatcherLog(@"EPTP ptov pointers invalid");
+        return;
+    }
+    uint32_t count = 0;
+    if (!EPRead(kernel, countPtr, &count, 4) || count == 0 || count > 16) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTP ptov count invalid %u", count]);
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t raw[0x18] = {0};
+        if (!EPRead(kernel, tablePtr + (uint64_t)i * 0x18, raw, sizeof(raw)))
+            break;
+        uint64_t pa = 0, va = 0;
+        uint32_t pages = 0;
+        memcpy(&pa, raw, 8);
+        memcpy(&va, raw + 8, 8);
+        memcpy(&pages, raw + 16, 4);
+        gEPPhys[gEPPhysCount].pa = pa;
+        gEPPhys[gEPPhysCount].va = va;
+        gEPPhys[gEPPhysCount].pages = pages;
+        gEPPhysCount++;
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTP ptov loaded ranges=%d", gEPPhysCount]);
+}
+
+static uint64_t EPPhysToVA(TCKernel *kernel, uint64_t pa) {
+    EPPhysLoad(kernel);
+    for (int i = 0; i < gEPPhysCount; ++i) {
+        uint64_t span = (uint64_t)gEPPhys[i].pages << 14;
+        if (pa >= gEPPhys[i].pa && pa < gEPPhys[i].pa + span) {
+            return gEPPhys[i].va + (pa - gEPPhys[i].pa);
+        }
+    }
+    return 0;
+}
+
+static BOOL EPUserVAToPA(TCKernel *kernel, uint64_t pmap, uint64_t va,
+                         uint64_t *paOut, uint64_t *leafOut) {
+    if (!pmap || !paOut) return NO;
+    uint64_t tteRaw = 0, ttep = 0;
+    if (!EPRead(kernel, pmap, &tteRaw, 8) ||
+        !EPRead(kernel, pmap + 8, &ttep, 8)) {
+        TCTweakCoreWatcherLog(@"EPTP pmap tte/ttep unreadable");
+        return NO;
+    }
+    uint64_t rootVA = EPNormalizePointer(tteRaw);
+    if (!EPIsKernelPointer(rootVA)) {
+        rootVA = EPPhysToVA(kernel, ttep & 0x0000ffffffffc000ULL);
+    }
+    if (!EPIsKernelPointer(rootVA)) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTP no user root tteRaw=0x%llx ttep=0x%llx",
+            (unsigned long long)tteRaw, (unsigned long long)ttep]);
+        return NO;
+    }
+    uint64_t l2 = (va >> 25) & 0x7ffULL;
+    uint64_t l3 = (va >> 14) & 0x7ffULL;
+    uint64_t idx6 = (va >> 36) & 0x3fULL;
+    uint64_t idx11 = (va >> 36) & 0x7ffULL;
+    uint64_t candidates[2] = { idx6, idx11 };
+    uint64_t e1 = 0;
+    BOOL haveE1 = NO;
+    for (int i = 0; i < 2; ++i) {
+        if (i == 1 && candidates[1] == candidates[0]) break;
+        uint64_t entry = 0;
+        if (!EPRead(kernel, rootVA + candidates[i] * 8, &entry, 8)) continue;
+        if ((entry & 3) == 1 || (entry & 3) == 3) {
+            e1 = entry;
+            haveE1 = YES;
+            break;
+        }
+    }
+    if (!haveE1) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTP l1 missing rootVA=0x%llx va=0x%llx",
+            (unsigned long long)rootVA, (unsigned long long)va]);
+        return NO;
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTP l1=0x%llx rootVA=0x%llx", (unsigned long long)e1,
+        (unsigned long long)rootVA]);
+    if ((e1 & 3) == 1) {
+        *paOut = (e1 & 0x0000fff000000000ULL) | (va & ((1ULL << 36) - 1));
+        if (leafOut) *leafOut = e1;
+        return YES;
+    }
+    uint64_t t2 = EPPhysToVA(kernel, e1 & 0x0000ffffffffc000ULL);
+    uint64_t e2 = 0;
+    if (!t2 || !EPRead(kernel, t2 + l2 * 8, &e2, 8)) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTP l2 table missing t2=0x%llx", (unsigned long long)t2]);
+        return NO;
+    }
+    if ((e2 & 3) == 1) {
+        *paOut = (e2 & 0x0000fffffe000000ULL) | (va & ((1ULL << 25) - 1));
+        if (leafOut) *leafOut = e2;
+        return YES;
+    }
+    if ((e2 & 3) != 3) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTP l2 invalid e2=0x%llx", (unsigned long long)e2]);
+        return NO;
+    }
+    uint64_t t3 = EPPhysToVA(kernel, e2 & 0x0000ffffffffc000ULL);
+    uint64_t e3 = 0;
+    if (!t3 || !EPRead(kernel, t3 + l3 * 8, &e3, 8)) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTP l3 table missing t3=0x%llx", (unsigned long long)t3]);
+        return NO;
+    }
+    if ((e3 & 3) != 3) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTP l3 invalid e3=0x%llx", (unsigned long long)e3]);
+        return NO;
+    }
+    *paOut = (e3 & 0x0000ffffffffc000ULL) | (va & 0x3fffULL);
+    if (leafOut) *leafOut = e3;
+    return YES;
+}
+
+extern void sys_icache_invalidate(void *start, size_t len);
+
+__attribute__((noinline, used))
+static uint32_t EPTextPatchTarget(void) {
+    return 0x1111u;
+}
+
+static BOOL EPTextPatchProbe(TCKernel *kernel, uint64_t selfProc) {
+    BOOL fromRO = NO;
+    uint64_t task = EPTaskForProc(kernel, selfProc, &fromRO);
+    uint64_t map = task ? EPMapForTask(kernel, task) : 0;
+    uint64_t pmapRaw = 0, pmap = 0;
+    if (map) (void)EPRead(kernel, map + 0x58, &pmapRaw, 8);
+    pmap = EPNormalizePointer(pmapRaw);
+    uint32_t before = EPTextPatchTarget();
+    uint64_t fn = (uint64_t)(uintptr_t)&EPTextPatchTarget;
+    uint64_t pageVA = fn & ~0x3fffULL;
+    uint64_t pa = 0, leaf = 0;
+    BOOL walkOK = pmap && EPIsKernelPointer(pmap) &&
+        EPUserVAToPA(kernel, pmap, pageVA, &pa, &leaf);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTP target fn=0x%llx page=0x%llx before=0x%x pmap=0x%llx walkOK=%d pa=0x%llx leaf=0x%llx",
+        (unsigned long long)fn, (unsigned long long)pageVA, before,
+        (unsigned long long)pmap, walkOK, (unsigned long long)pa,
+        (unsigned long long)leaf]);
+    if (!walkOK) return NO;
+    uint64_t pagePA = pa & ~0x3fffULL;
+    uint64_t alias = EPPhysToVA(kernel, pagePA);
+    if (!alias) {
+        TCTweakCoreWatcherLog(@"EPTP physmap alias missing");
+        return NO;
+    }
+    uint64_t aliasPTE = 0;
+    BOOL pteOK = EPKernelLeafInfo(kernel, alias, &aliasPTE);
+    BOOL aliasWritable = pteOK && ((aliasPTE >> 7) & 1) == 0;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTP alias=0x%llx pteOK=%d aliasPTE=0x%llx writable=%d",
+        (unsigned long long)alias, pteOK, (unsigned long long)aliasPTE,
+        aliasWritable]);
+    if (!aliasWritable) return NO;
+    uint64_t target = alias + (fn - pageVA);
+    uint32_t orig[2] = {0};
+    if (!EPRead(kernel, target, orig, 8)) {
+        TCTweakCoreWatcherLog(@"EPTP original bytes unreadable");
+        return NO;
+    }
+    uint32_t patch[2] = {0x528266E0u /* movz w0,#0x1337 */, 0xD65F03C0u /* ret */};
+    BOOL wrote = [kernel writeBuffer:target input:patch size:8];
+    uint32_t back[2] = {0};
+    (void)EPRead(kernel, target, back, 8);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTP write wrote=%d back=0x%08x%08x orig=0x%08x%08x",
+        wrote, back[0], back[1], orig[0], orig[1]]);
+    BOOL patched = wrote && back[0] == patch[0] && back[1] == patch[1];
+    uint32_t result = before;
+    if (patched) {
+        sys_icache_invalidate((void *)(uintptr_t)fn, 16);
+        result = EPTextPatchTarget();
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTP call patched result=0x%x", result]);
+        (void)[kernel writeBuffer:target input:orig size:8];
+        uint32_t reverted[2] = {0};
+        (void)EPRead(kernel, target, reverted, 8);
+        sys_icache_invalidate((void *)(uintptr_t)fn, 16);
+        uint32_t afterRestore = EPTextPatchTarget();
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTP restore reverted=0x%08x%08x afterCall=0x%x",
+            reverted[0], reverted[1], afterRestore]);
+        return result == 0x1337u && afterRestore == before;
+    }
+    return NO;
+}
+
 BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
     TCKernel *kernel = TCKernel.shared;
     if (!kernel.ready) {
@@ -1343,6 +1565,15 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
     if (!selfInfo || !selfInfo.procAddress) {
         if (error) *error = EPError(2, @"could not resolve own proc");
         return NO;
+    }
+    {
+        BOOL textOK = EPTextPatchProbe(kernel, selfInfo.procAddress);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTP text-patch probe %@", textOK ? @"PASS" : @"FAIL"]);
+        if (textOK) {
+            if (summary) *summary = @"text-patch executable-page write PASS";
+            return YES;
+        }
     }
     {
         uint64_t devSlot = 0xfffffe0007e44e18ULL + kernel.kernelSlide;
@@ -1502,7 +1733,8 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
         @"TCVMPROBE SELF txm allows=0x%llx bit0=%llu",
         (unsigned long long)allowsWord,
         (unsigned long long)(allowsWord & 1)]);
-    if ((allowsWord & 1) == 0) {
+    static const BOOL kEPTrySelfAttachDiagnostic = NO;
+    if (kEPTrySelfAttachDiagnostic && (allowsWord & 1) == 0) {
         /* PT_TRACE_ME lets our own process ask the kernel to be traced by its
          * parent (launchd). The MACF debug check runs against the parent's
          * creds/sandbox, while AMFI checks the target (us, get-task-allow=1).
