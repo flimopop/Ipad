@@ -3216,6 +3216,126 @@ static void EPProcMemProbe(TCKernel *kernel, uint64_t proc, const char *label) {
         label, scanned, execChecked, rwChecked]);
 }
 
+static BOOL EPReadUserMem(TCKernel *kernel, uint64_t pmap, uint64_t va,
+                          void *out, size_t size) {
+    uint8_t *dst = (uint8_t *)out;
+    size_t done = 0;
+    while (done < size) {
+        uint64_t cur = va + done;
+        uint64_t page = cur & ~0x3fffULL;
+        size_t off = (size_t)(cur & 0x3fffULL);
+        uint64_t pa = 0, leaf = 0;
+        if (!EPUserVAToPA(kernel, pmap, page, &pa, &leaf)) return NO;
+        uint64_t alias = EPPhysToVA(kernel, pa & ~0x3fffULL);
+        if (!alias) return NO;
+        size_t chunk = 0x4000 - off;
+        if (chunk > size - done) chunk = size - done;
+        if (!EPRead(kernel, alias + off, dst + done, chunk)) return NO;
+        done += chunk;
+    }
+    return YES;
+}
+
+static void EPDumpMachoHeader(TCKernel *kernel, uint64_t pmap, uint64_t base,
+                              const char *label) {
+    uint8_t hdr[0x4000] = {0};
+    if (!EPReadUserMem(kernel, pmap, base, hdr, sizeof(hdr))) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPMACHO %s base=0x%llx read failed", label,
+            (unsigned long long)base]);
+        return;
+    }
+    uint32_t magic = 0, cputype = 0, ncmds = 0, sizeofcmds = 0;
+    memcpy(&magic, hdr, 4);
+    memcpy(&cputype, hdr + 4, 4);
+    memcpy(&ncmds, hdr + 16, 4);
+    memcpy(&sizeofcmds, hdr + 20, 4);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPMACHO %s base=0x%llx magic=0x%x cpu=0x%x ncmds=%u sizeofcmds=%u",
+        label, (unsigned long long)base, magic, cputype, ncmds, sizeofcmds]);
+    if (magic != 0xfeedfacf) return;
+    size_t off = 32;
+    size_t cmdEnd = off + sizeofcmds;
+    if (cmdEnd > sizeof(hdr)) cmdEnd = sizeof(hdr);
+    for (uint32_t i = 0; i < ncmds && off + 8 <= cmdEnd; ++i) {
+        uint32_t cmd = 0, cmdsize = 0;
+        memcpy(&cmd, hdr + off, 4);
+        memcpy(&cmdsize, hdr + off + 4, 4);
+        if (cmdsize < 8 || off + cmdsize > sizeof(hdr)) break;
+        if (cmd == 0x19 && cmdsize >= 0x48) {
+            char seg[17] = {0};
+            memcpy(seg, hdr + off + 8, 16);
+            uint64_t vmaddr = 0, vmsize = 0, fileoff = 0, filesize = 0;
+            uint32_t maxprot = 0, initprot = 0, nsects = 0;
+            memcpy(&vmaddr, hdr + off + 0x18, 8);
+            memcpy(&vmsize, hdr + off + 0x20, 8);
+            memcpy(&fileoff, hdr + off + 0x28, 8);
+            memcpy(&filesize, hdr + off + 0x30, 8);
+            memcpy(&maxprot, hdr + off + 0x38, 4);
+            memcpy(&initprot, hdr + off + 0x3c, 4);
+            memcpy(&nsects, hdr + off + 0x40, 4);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPMACHO %s seg=%s vmaddr=0x%llx vmsize=0x%llx "
+                @"fileoff=0x%llx filesize=0x%llx init=%u max=%u nsects=%u",
+                label, seg, (unsigned long long)vmaddr,
+                (unsigned long long)vmsize, (unsigned long long)fileoff,
+                (unsigned long long)filesize, initprot, maxprot, nsects]);
+        } else if (cmd == 0x1b && cmdsize >= 24) {
+            NSMutableString *u = [NSMutableString string];
+            for (int k = 0; k < 16; ++k)
+                [u appendFormat:@"%02x", hdr[off + 8 + k]];
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPMACHO %s uuid=%@", label, u]);
+        }
+        off += cmdsize;
+    }
+}
+
+static void EPFortniteMacho(TCKernel *kernel, uint64_t proc) {
+    BOOL fromRO = NO;
+    uint64_t task = EPTaskForProc(kernel, proc, &fromRO);
+    uint64_t map = task ? EPMapForTask(kernel, task) : 0;
+    uint64_t pmapRaw = 0, pmap = 0;
+    if (map) (void)EPRead(kernel, map + 0x58, &pmapRaw, 8);
+    pmap = EPNormalizePointer(pmapRaw);
+    if (!EPIsValidKernelVA(map) || !EPIsValidKernelVA(pmap)) return;
+    uint64_t h0 = 0;
+    (void)EPRead(kernel, map + 0x00, &h0, 8);
+    uint64_t entry = EPNormalizePointer(h0);
+    for (int i = 0; i < 300 && EPIsValidKernelVA(entry) && entry != map &&
+         (entry & 7) == 0; ++i) {
+        uint64_t raw[5] = {0};
+        if (!EPRead(kernel, entry, raw, 0x28)) break;
+        uint64_t nextRaw = raw[1], start = raw[2], end = raw[3];
+        uint64_t flagsWord = 0;
+        if (!EPRead(kernel, entry + 0x38, &flagsWord, 8)) break;
+        uint32_t flags = (uint32_t)flagsWord;
+        if (start >= end || end > 0x100000000000ULL) break;
+        uint32_t prot = (flags & 0x70) >> 4;
+        if (prot & 4) {
+            uint8_t m[4] = {0};
+            if (EPReadUserMem(kernel, pmap, start, m, 4)) {
+                uint32_t magic = 0;
+                memcpy(&magic, m, 4);
+                if (magic == 0xfeedfacf) {
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"EPFORT main base=0x%llx end=0x%llx entry=0x%llx",
+                        (unsigned long long)start, (unsigned long long)end,
+                        (unsigned long long)entry]);
+                    EPDumpMachoHeader(kernel, pmap, start, "Fortnite");
+                    return;
+                }
+            }
+        }
+        uint64_t next = EPNormalizePointer(nextRaw);
+        if (!EPIsValidKernelVA(next) || next == entry || next == map ||
+            (next & 7) != 0)
+            break;
+        entry = next;
+    }
+    TCTweakCoreWatcherLog(@"EPFORT main Mach-O not found in first 300 entries");
+}
+
 static void EPFortniteProbe(TCKernel *kernel) {
     NSArray *all = [TCProcess.shared allProcesses];
     TCProcessInfo *sb = nil;
@@ -3235,8 +3355,10 @@ static void EPFortniteProbe(TCKernel *kernel) {
         @"EPFORT scan procs=%lu hits=[%@] fort=%@(%d) sb=%d",
         (unsigned long)all.count, hits, fort.name ?: @"-",
         fort ? fort.pid : -1, sb != nil]);
-    if (fort && fort.procAddress)
+    if (fort && fort.procAddress) {
         EPProcMemProbe(kernel, fort.procAddress, "Fortnite");
+        EPFortniteMacho(kernel, fort.procAddress);
+    }
     if (sb && sb.procAddress)
         EPProcMemProbe(kernel, sb.procAddress, "SpringBoard");
 }
