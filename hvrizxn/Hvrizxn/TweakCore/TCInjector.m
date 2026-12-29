@@ -349,6 +349,19 @@ static void TCDumpProcOSE(TCKernel *kernel, uint64_t proc, NSString *tag,
 
     BOOL ok = NO;
     {
+        NSString *remapSummary = nil;
+        NSError *remapError = nil;
+        BOOL remapOK = TCExecProbeRemapTest(proc.procAddress, getpid(),
+                                            &remapSummary, &remapError);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPREMAP %@: %@", remapOK ? @"PASS" : @"FAIL",
+            remapOK ? (remapSummary ?: @"") :
+                (remapError.localizedDescription ?: @"unknown")]);
+        ok = remapOK;
+        operationError = remapError;
+        goto ep_cleanup;
+    }
+    {
     size_t length = strlen(path.UTF8String) + 1;
     uint64_t mallocArgs[8] = {length, 0, 0, 0, 0, 0, 0, 0};
     uint64_t remoteString = 0;
@@ -373,7 +386,7 @@ static void TCDumpProcOSE(TCKernel *kernel, uint64_t proc, NSString *tag,
             }
             uint64_t savedTgtState = 0;
             BOOL stateSwapped = NO;
-            if (tgtEnt && tgtState && selfState) {
+            if (NO && tgtEnt && tgtState && selfState) {
                 savedTgtState = tgtState;
                 uint64_t newState = selfState;
                 BOOL sw = [kernel writeBuffer:tgtEnt + 0x10
@@ -505,6 +518,7 @@ static void TCDumpProcOSE(TCKernel *kernel, uint64_t proc, NSString *tag,
     }
     }
 
+ep_cleanup:
     krw_duo_general_session_stop();
     krw_duo_detach_worker_io();
     if (io.fd >= 0) {

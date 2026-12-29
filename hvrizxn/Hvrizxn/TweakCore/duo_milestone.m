@@ -10435,6 +10435,7 @@ typedef struct {
     char errorMessage[512];
     pid_t targetPID;
     uint64_t generation;
+    uint64_t callStackTop;
     pthread_t thread;
 } RCDuoGeneralSessionState;
 
@@ -10565,6 +10566,7 @@ static BOOL RCDuoGeneralSessionLoop(
         callStack && callStack <= kDuoUserVAMask) {
         uint64_t top = (callStack + 0x80000 - 0x40) & ~UINT64_C(0xF);
         signer->callStackTop = top;
+        gRCDuoGeneral.callStackTop = top;
         RCLog(logger,
             @"RC DUO GENERAL_STACK base=0x%016llx top=0x%016llx size=0x80000",
             callStack, top);
@@ -11741,6 +11743,14 @@ uint64_t krw_duo_general_session_generation(void) {
     uint64_t generation = gRCDuoGeneral.generation;
     pthread_mutex_unlock(&gRCDuoGeneral.mutex);
     return generation;
+}
+
+uint64_t krw_duo_general_stack_top(void) {
+    pthread_once(&gRCDuoGeneralInitOnce, RCDuoGeneralInitOnce);
+    pthread_mutex_lock(&gRCDuoGeneral.mutex);
+    uint64_t top = gRCDuoGeneral.callStackTop;
+    pthread_mutex_unlock(&gRCDuoGeneral.mutex);
+    return top;
 }
 
 static BOOL RCDuoGeneralSubmit(RCDuoGeneralCommandKind kind, const char *name,

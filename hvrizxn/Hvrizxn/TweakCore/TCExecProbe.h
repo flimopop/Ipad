@@ -11,6 +11,13 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT BOOL TCExecProbeSelfTest(NSString * _Nullable * _Nullable summary,
                                             NSError * _Nullable * _Nullable error);
 
+/* Remap TweakCoreHook.dylib __TEXT from Hvrizxn into the target task with
+ * mach_vm_remap using a task port fetched by the target via task_for_pid. */
+FOUNDATION_EXPORT BOOL TCExecProbeRemapTest(uint64_t targetProcAddress,
+                                            pid_t selfPid,
+                                            NSString * _Nullable * _Nullable summary,
+                                            NSError * _Nullable * _Nullable error);
+
 /* Same probe against a remote task (SpringBoard) using the active Duo
  * general session. The mapping, payload write, protection change and call
  * all happen inside the target process via RemoteCall. */

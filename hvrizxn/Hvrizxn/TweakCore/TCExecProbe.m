@@ -13,6 +13,7 @@
 #import <errno.h>
 #import <limits.h>
 #import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <mach/mach.h>
 #import <poll.h>
 #import <signal.h>
@@ -2286,6 +2287,219 @@ static void EPRemoteTrySandboxInit(uint64_t va) {
                 @"EPREMOTE sandbox_init errbuf: %s", msg]);
         }
     }
+}
+
+/* Cross-task executable remap test: remap TweakCoreHook.dylib's __TEXT
+ * segment from Hvrizxn into SpringBoard via mach_vm_remap (no file_check_mmap
+ * / F_CHECK_LV hook in this path). Requires a task port for Hvrizxn obtained
+ * by SpringBoard through task_for_pid (target has get-task-allow + devmode).
+ * The remap entry goes through vm_map_entry_cs_associate -> TXM
+ * AssociateCodeSignature with the loaded dylib's registered signature object.
+ * If TXM accepts, the marker function is called via Duo call-address. */
+BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
+                          NSString **summary, NSError **error) {
+    TCKernel *kernel = TCKernel.shared;
+    if (!kernel.ready) {
+        if (error) *error = EPError(40, @"KRW is not ready");
+        return NO;
+    }
+    BOOL fromRO = NO;
+    uint64_t task = EPTaskForProc(kernel, targetProcAddress, &fromRO);
+    uint64_t map = task ? EPMapForTask(kernel, task) : 0;
+    if (!task || !map) {
+        if (error) *error = EPError(41, @"target task/map unavailable");
+        return NO;
+    }
+    NSString *hookPath = [NSBundle.mainBundle.resourcePath
+        stringByAppendingPathComponent:@"TweakCoreShims/TweakCoreHook.dylib"];
+    void *hookHandle = dlopen(hookPath.UTF8String, RTLD_NOW | RTLD_NOLOAD);
+    if (!hookHandle) hookHandle = dlopen(hookPath.UTF8String, RTLD_NOW);
+    void *sym = hookHandle ? dlsym(hookHandle, "TCHookProbeMarker") : NULL;
+    if (!sym) sym = dlsym(RTLD_DEFAULT, "TCHookProbeMarker");
+    Dl_info dli = {0};
+    if (!sym || !dladdr(sym, &dli) || !dli.dli_fbase) {
+        TCTweakCoreWatcherLog(@"EPREMAP local TCHookProbeMarker unavailable");
+        if (error) *error = EPError(42, @"local TweakCoreHook image unavailable");
+        return NO;
+    }
+    const struct mach_header_64 *mh =
+        (const struct mach_header_64 *)dli.dli_fbase;
+    struct segment_command_64 textSeg = {0};
+    BOOL haveText = NO;
+    if (mh->magic == MH_MAGIC_64) {
+        const uint8_t *p = (const uint8_t *)(mh + 1);
+        for (uint32_t i = 0; i < mh->ncmds; ++i) {
+            const struct load_command *lc = (const struct load_command *)p;
+            if (lc->cmdsize < sizeof(*lc)) break;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *sc =
+                    (const struct segment_command_64 *)lc;
+                if (strncmp(sc->segname, "__TEXT", 16) == 0) {
+                    textSeg = *sc;
+                    haveText = YES;
+                    break;
+                }
+            }
+            p += lc->cmdsize;
+        }
+    }
+    if (!haveText || textSeg.vmsize == 0) {
+        TCTweakCoreWatcherLog(@"EPREMAP __TEXT segment missing");
+        if (error) *error = EPError(43, @"TweakCoreHook __TEXT missing");
+        return NO;
+    }
+    uint64_t mhAddr = (uint64_t)(uintptr_t)mh;
+    uint64_t segSrc = mhAddr; /* dylib __TEXT base = slide + vmaddr */
+    uint64_t alignedSrc = segSrc & ~0x3fffULL;
+    uint64_t lead = segSrc - alignedSrc;
+    uint64_t mapSize = (textSeg.vmsize + lead + 0x3fffULL) & ~0x3fffULL;
+    uint64_t funcSrc = (uint64_t)(uintptr_t)sym;
+    if (funcSrc < alignedSrc || funcSrc - alignedSrc >= mapSize) {
+        TCTweakCoreWatcherLog(@"EPREMAP symbol outside __TEXT range");
+        if (error) *error = EPError(44, @"marker outside __TEXT range");
+        return NO;
+    }
+    uint64_t funcOff = funcSrc - alignedSrc;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPREMAP local mh=0x%llx vmaddr=0x%llx vmsize=0x%llx src=0x%llx size=0x%llx func=0x%llx off=0x%llx",
+        (unsigned long long)mhAddr,
+        (unsigned long long)textSeg.vmaddr,
+        (unsigned long long)textSeg.vmsize,
+        (unsigned long long)alignedSrc,
+        (unsigned long long)mapSize,
+        (unsigned long long)funcSrc,
+        (unsigned long long)funcOff]);
+
+    NSError *e = nil;
+    uint64_t selfSymAddr = (uint64_t)(uintptr_t)
+        dlsym(RTLD_DEFAULT, "mach_task_self_");
+    uint32_t sbTaskPort = 0;
+    BOOL readSelfPort = selfSymAddr &&
+        krw_duo_general_read(selfSymAddr, &sbTaskPort,
+                             sizeof(sbTaskPort), &e);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPREMAP sb mach_task_self_ addr=0x%llx read=%d port=%u",
+        (unsigned long long)selfSymAddr, readSelfPort, (unsigned)sbTaskPort]);
+    if (!sbTaskPort) {
+        if (error) *error = EPError(45,
+            @"could not read SpringBoard task port");
+        return NO;
+    }
+    NSError *allocErr = nil;
+    uint64_t mallocArgs[8] = {0x1000, 0, 0, 0, 0, 0, 0, 0};
+    uint64_t scratch = 0;
+    if (!krw_duo_general_call_name("malloc", mallocArgs, &scratch,
+                                   &allocErr) || !scratch) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPREMAP scratch malloc failed: %@",
+            allocErr.localizedDescription ?: @"unknown"]);
+        if (error) *error = EPError(46, @"target scratch malloc failed");
+        return NO;
+    }
+    uint8_t z[0x40] = {0};
+    (void)krw_duo_general_write(scratch, z, sizeof(z), &e);
+    NSError *tfpErr = nil;
+    uint64_t tfpArgs[8] = {(uint64_t)sbTaskPort,
+        (uint64_t)(uint32_t)selfPid, scratch, 0, 0, 0, 0, 0};
+    uint64_t tfpRet = ~0ULL;
+    BOOL tfpOK = krw_duo_general_call_name("task_for_pid", tfpArgs,
+                                           &tfpRet, &tfpErr);
+    uint32_t hvPort = 0;
+    BOOL hvOK = krw_duo_general_read(scratch, &hvPort, sizeof(hvPort), &e);
+    uint32_t tfpCode = tfpOK ? (uint32_t)tfpRet : 0xffffffffu;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPREMAP task_for_pid ok=%d ret=0x%x hvPortRead=%d hvPort=%u err=%@",
+        tfpOK, tfpCode, hvOK, (unsigned)hvPort,
+        tfpErr.localizedDescription ?: @"none"]);
+    if (!tfpOK || tfpCode != 0 || !hvPort) {
+        if (error) *error = EPError(47, [NSString stringWithFormat:
+            @"task_for_pid(%d) failed ret=0x%x", (int)selfPid, tfpCode]);
+        return NO;
+    }
+    /* scratch+0x10 = target address (0), +0x18 = cur_prot RX,
+     * +0x1c = max_prot RX. */
+    uint64_t remapIn[2] = {0, 0x0000000500000005ULL};
+    (void)krw_duo_general_write(scratch + 0x10, remapIn, sizeof(remapIn), &e);
+    uint64_t stackTop = krw_duo_general_stack_top();
+    uint64_t stackArgs[3] = {scratch + 0x18, scratch + 0x1c, 0};
+    BOOL stackOK = stackTop &&
+        krw_duo_general_write(stackTop, stackArgs, sizeof(stackArgs), &e);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPREMAP stack top=0x%llx write=%d",
+        (unsigned long long)stackTop, stackOK]);
+    uint64_t remapArgs[8] = {(uint64_t)sbTaskPort, scratch + 0x10, mapSize,
+        0, 1 /* VM_FLAGS_ANYWHERE */, (uint64_t)hvPort, alignedSrc,
+        0 /* copy = FALSE */};
+    uint64_t remapRet = ~0ULL;
+    NSError *remapErr = nil;
+    EPMsgbuf mbPre = EPMsgbufSnapshot(kernel);
+    BOOL remapOK = krw_duo_general_call_name("mach_vm_remap", remapArgs,
+                                             &remapRet, &remapErr);
+    EPLogMsgbufDelta(kernel, mbPre, @"EPREMAP");
+    uint32_t remapCode = remapOK ? (uint32_t)remapRet : 0xffffffffu;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPREMAP mach_vm_remap callOK=%d ret=0x%x err=%@",
+        remapOK, remapCode, remapErr.localizedDescription ?: @"none"]);
+    uint64_t targetAddr = 0;
+    uint32_t curProt = 0, maxProt = 0;
+    (void)krw_duo_general_read(scratch + 0x10, &targetAddr, 8, &e);
+    (void)krw_duo_general_read(scratch + 0x18, &curProt, 4, &e);
+    (void)krw_duo_general_read(scratch + 0x1c, &maxProt, 4, &e);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPREMAP result addr=0x%llx cur=0x%x max=0x%x",
+        (unsigned long long)targetAddr, curProt, maxProt]);
+    uint32_t flags = 0;
+    uint64_t entry = 0;
+    uint32_t scanned = 0;
+    BOOL found = targetAddr && EPFindEntry(kernel, map, targetAddr, &entry,
+                                           &flags, &scanned);
+    if (found) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPREMAP entry=0x%llx scanned=%u %@",
+            (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
+    } else if (targetAddr) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPREMAP entry lookup failed scanned=%u", scanned]);
+    }
+    uint32_t prot = (flags & EPFlagProtMask) >> EPFlagProtShift;
+    BOOL mappedExec = remapOK && remapCode == 0 && targetAddr &&
+        (curProt & VM_PROT_EXECUTE) && found &&
+        (flags & EPFlagCSMAssociated) && (prot & VM_PROT_EXECUTE);
+    uint64_t markerRet = 0;
+    BOOL markerOK = NO;
+    if (mappedExec) {
+        uint64_t fn = targetAddr + funcOff;
+        NSError *callErr = nil;
+        BOOL callOK = krw_duo_general_call_address(fn, NULL, &markerRet,
+                                                   &callErr);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPREMAP marker call fn=0x%llx ok=%d result=0x%llx err=%@",
+            (unsigned long long)fn, callOK,
+            (unsigned long long)markerRet,
+            callErr.localizedDescription ?: @"none"]);
+        markerOK = callOK && (uint32_t)markerRet == 0x5151u;
+    } else if (targetAddr) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPREMAP skip marker call mappedExec=%d csm=%u prot=0x%x",
+            mappedExec, (flags & EPFlagCSMAssociated) ? 1 : 0, prot]);
+    }
+    {
+        uint64_t freeArgs[8] = {scratch, 0, 0, 0, 0, 0, 0, 0};
+        uint64_t fr = 0;
+        NSError *fe = nil;
+        (void)krw_duo_general_call_name("free", freeArgs, &fr, &fe);
+    }
+    if (markerOK) {
+        if (summary) *summary = [NSString stringWithFormat:
+            @"remap=0x%llx entry=0x%llx flags=0x%08x marker=0x%llx",
+            (unsigned long long)targetAddr, (unsigned long long)entry, flags,
+            (unsigned long long)markerRet];
+        return YES;
+    }
+    if (error) *error = EPError(48, [NSString stringWithFormat:
+        @"remap probe failed callOK=%d ret=0x%x addr=0x%llx cur=0x%x flags=0x%08x",
+        remapOK, remapCode, (unsigned long long)targetAddr, curProt, flags]);
+    return NO;
 }
 
 BOOL TCExecProbeRemote(uint64_t targetProcAddress, pid_t attachPid,
