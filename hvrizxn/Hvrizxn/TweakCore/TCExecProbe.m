@@ -1523,108 +1523,119 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
             } else {
                 dispatch_async(dispatch_get_global_queue(
                     QOS_CLASS_USER_INITIATED, 0), ^{
-                    uint64_t myCtid = 0;
-                    (void)pthread_threadid_np(pthread_self(), &myCtid);
                     const uint32_t stopBit = 0x10000u;
                     const uint32_t usr1Bit = 0x20000000u;
-                    const uint32_t winStart = 0x80u;
-                    const int winWords = 160; /* 0x80..0x300 */
+                    const uint32_t winStart = 0x0u;
+                    const int winWords = 256; /* 0x0..0x400 */
                     sigset_t blockUsr1;
                     sigemptyset(&blockUsr1);
                     sigaddset(&blockUsr1, SIGUSR1);
-                    (void)pthread_sigmask(SIG_BLOCK, &blockUsr1, NULL);
-                    uint32_t usr1SetRaw = 0;
-                    memcpy(&usr1SetRaw, &blockUsr1,
-                           sizeof(usr1SetRaw) < sizeof(blockUsr1) ?
-                           sizeof(usr1SetRaw) : sizeof(blockUsr1));
+                    mach_port_t myMach = mach_thread_self();
+                    /* Resolve our own thread port name to the kernel thread
+                     * via task->itk_space->is_table->ie_object->ip_kobject. */
+                    uint64_t myThr = 0;
+                    uint64_t space = 0, rawTable = 0;
+                    if (EPRead(kernel, helperTask + duoOff->task_itk_space,
+                               &space, 8)) {
+                        space = EPNormalizePointer(space);
+                        if (EPIsKernelPointer(space) &&
+                            EPRead(kernel, space + duoOff->ipc_space_table,
+                                   &rawTable, 8)) {
+                            uint64_t v = rawTable & 0x3ffffffffffULL;
+                            if ((v & 0x20000000000ULL) == 0 && v) {
+                                v = (v & ~0x3fffULL & ~0x20000000000ULL) |
+                                    0x20000000000ULL;
+                            } else {
+                                v &= ~0x1fULL;
+                            }
+                            uint64_t table = EPNormalizePointer(v);
+                            if (EPIsKernelPointer(table)) {
+                                uint64_t entry = table +
+                                    ((uint64_t)myMach >> 8) *
+                                    duoOff->ipc_entry_size;
+                                uint64_t rawPort = 0;
+                                if (EPRead(kernel,
+                                        entry + duoOff->ipc_entry_object,
+                                        &rawPort, 8)) {
+                                    uint64_t port =
+                                        EPNormalizePointer(rawPort);
+                                    uint64_t rawKobj = 0;
+                                    if (EPIsKernelPointer(port) &&
+                                        EPRead(kernel,
+                                            port + duoOff->ipc_port_kobject,
+                                            &rawKobj, 8)) {
+                                        myThr = EPNormalizePointer(rawKobj);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     usleep(300000);
-                    uint64_t listHead = helperTask + duoOff->task_threads;
-                    uint64_t thrAddrs[24] = {0};
-                    uint64_t uthAddrs[24] = {0};
-                    uint32_t snapB[24][160];
-                    uint32_t snapU[24][160];
-                    memset(snapB, 0, sizeof(snapB));
-                    memset(snapU, 0, sizeof(snapU));
-                    int nThreads = 0;
-                    uint64_t scan = 0;
-                    (void)EPRead(kernel, listHead, &scan, 8);
-                    for (int i = 0; i < 24 && scan; ++i) {
-                        uint64_t thr = EPNormalizePointer(scan);
-                        if (!EPIsKernelPointer(thr)) break;
-                        uint64_t uth = thr + duoOff->thread_size;
-                        thrAddrs[nThreads] = thr;
-                        uthAddrs[nThreads] = uth;
-                        (void)EPRead(kernel, uth + winStart,
-                                     snapB[nThreads],
+                    uint32_t *snapB = calloc(winWords, sizeof(uint32_t));
+                    uint32_t *snapU = calloc(winWords, sizeof(uint32_t));
+                    uint32_t sigMaskOff = 0;
+                    BOOL found = NO;
+                    if (myThr && EPIsKernelPointer(myThr) && snapB && snapU) {
+                        uint64_t myUth = myThr + duoOff->thread_size;
+                        (void)pthread_sigmask(SIG_BLOCK, &blockUsr1, NULL);
+                        usleep(20000);
+                        (void)EPRead(kernel, myUth + winStart, snapB,
                                      (size_t)winWords * 4);
-                        nThreads++;
-                        uint64_t next = 0;
-                        if (!EPRead(kernel, thr +
-                                    duoOff->thread_task_threads,
-                                    &next, 8)) break;
-                        next = EPNormalizePointer(next);
-                        if (!next || next == thr || next == listHead) break;
-                        scan = next;
-                    }
-                    (void)pthread_sigmask(SIG_UNBLOCK, &blockUsr1, NULL);
-                    usleep(30000);
-                    for (int i = 0; i < nThreads; ++i) {
-                        (void)EPRead(kernel, uthAddrs[i] + winStart,
-                                     snapU[i], (size_t)winWords * 4);
-                    }
-                    int sigMaskWord = -1;
-                    int helperIdx = -1;
-                    for (int w = 0; w < winWords; ++w) {
-                        int onesB = 0, onesU = 0, idxB = -1;
-                        for (int i = 0; i < nThreads; ++i) {
-                            if (snapB[i][w] & usr1Bit) { onesB++; idxB = i; }
-                            if (snapU[i][w] & usr1Bit) { onesU++; }
-                        }
-                        if (onesB == 1 && onesU == 0) {
-                            sigMaskWord = w;
-                            helperIdx = idxB;
-                            break;
+                        (void)pthread_sigmask(SIG_UNBLOCK, &blockUsr1, NULL);
+                        usleep(20000);
+                        (void)EPRead(kernel, myUth + winStart, snapU,
+                                     (size_t)winWords * 4);
+                        for (int w = 0; w < winWords; ++w) {
+                            if ((snapB[w] & usr1Bit) &&
+                                !(snapU[w] & usr1Bit)) {
+                                sigMaskOff = winStart + (uint32_t)w * 4u;
+                                found = YES;
+                                break;
+                            }
                         }
                     }
-                    uint32_t sigMaskOff = sigMaskWord >= 0 ?
-                        winStart + (uint32_t)sigMaskWord * 4u : 0;
                     TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"TCVMPROBE SELF helper scan ctid=0x%llx usr1Set=0x%x threads=%d found=%d sigmaskOff=0x%x helperIdx=%d",
-                        (unsigned long long)myCtid, usr1SetRaw, nThreads,
-                        sigMaskWord >= 0, sigMaskOff, helperIdx]);
+                        @"TCVMPROBE SELF helper port=%u myThr=0x%llx uth=0x%llx found=%d sigmaskOff=0x%x",
+                        (unsigned)myMach, (unsigned long long)myThr,
+                        (unsigned long long)(myThr ? myThr +
+                            duoOff->thread_size : 0),
+                        found, sigMaskOff]);
                     uint64_t savedAddrs[24] = {0};
                     uint32_t savedMasks[24] = {0};
                     int savedCount = 0;
-                    uint64_t helperThr = 0;
-                    if (sigMaskWord >= 0 && helperIdx >= 0) {
-                        helperThr = thrAddrs[helperIdx];
-                        for (int i = 0; i < nThreads; ++i) {
-                            uint64_t maskAddr = uthAddrs[i] + sigMaskOff;
-                            uint32_t mask = snapU[i][sigMaskWord];
+                    if (found) {
+                        uint64_t listHead = helperTask + duoOff->task_threads;
+                        uint64_t scan = 0;
+                        (void)EPRead(kernel, listHead, &scan, 8);
+                        for (int i = 0; i < 24 && scan; ++i) {
+                            uint64_t thr = EPNormalizePointer(scan);
+                            if (!EPIsKernelPointer(thr)) break;
+                            uint64_t uth = thr + duoOff->thread_size;
+                            uint64_t maskAddr = uth + sigMaskOff;
+                            uint32_t mask = 0;
+                            (void)EPRead(kernel, maskAddr, &mask, 4);
+                            BOOL isMe = (thr == myThr);
                             savedAddrs[savedCount] = maskAddr;
                             savedMasks[savedCount] = mask;
                             savedCount++;
-                            uint32_t nm = (i == helperIdx)
-                                ? (mask & ~stopBit)
-                                : (mask | stopBit);
+                            uint32_t nm = isMe ? (mask & ~stopBit)
+                                               : (mask | stopBit);
                             if (nm != mask) {
                                 (void)[kernel writeBuffer:maskAddr
                                                      input:&nm size:4];
                             }
+                            uint64_t next = 0;
+                            if (!EPRead(kernel, thr +
+                                        duoOff->thread_task_threads,
+                                        &next, 8)) break;
+                            next = EPNormalizePointer(next);
+                            if (!next || next == thr || next == listHead)
+                                break;
+                            scan = next;
                         }
-                    } else {
-                        NSMutableString *hex = [NSMutableString string];
-                        for (int i = 0; i < nThreads && i < 3; ++i) {
-                            [hex appendFormat:@" t%d:", i];
-                            for (int w = 0; w < winWords; ++w) {
-                                if (snapB[i][w])
-                                    [hex appendFormat:@" b+0x%x=0x%x",
-                                        winStart + w * 4, snapB[i][w]];
-                            }
-                        }
-                        TCTweakCoreWatcherLog([NSString stringWithFormat:
-                            @"TCVMPROBE SELF helper window no sigmask match:%@", hex]);
                     }
+                    free(snapB);
+                    free(snapU);
                     TCTweakCoreWatcherLog([NSString stringWithFormat:
                         @"TCVMPROBE SELF helper masksSet=%d calling ptrace now",
                         savedCount]);
@@ -1637,8 +1648,8 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                     TCTweakCoreWatcherLog([NSString stringWithFormat:
                         @"TCVMPROBE SELF helper ptrace returned ret=%d errno=%d",
                         r, e]);
-                    if (helperThr) {
-                        uint64_t uth = helperThr + duoOff->thread_size;
+                    if (myThr && found) {
+                        uint64_t uth = myThr + duoOff->thread_size;
                         uint32_t pend = 0;
                         (void)EPRead(kernel, uth + 0xf4, &pend, 4);
                         pend &= ~stopBit;
@@ -1650,6 +1661,7 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                         (void)[kernel writeBuffer:savedAddrs[i]
                                              input:&m size:4];
                     }
+                    mach_port_deallocate(mach_task_self(), myMach);
                     TCTweakCoreWatcherLog(
                         @"TCVMPROBE SELF helper masks restored");
                 });
