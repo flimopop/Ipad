@@ -4208,6 +4208,66 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
     }
 
     {
+        /* Direct file-backed mapping test in the target: mmap the signed
+         * TweakCoreHook.dylib file PROT_READ|PROT_EXEC (bypassing dyld's
+         * F_CHECK_LV fcntl) and call TCHookProbeMarker. TXM validates the
+         * page signature on fault; if accepted, execution returns 0x5151. */
+        const char *fmPath = hookPath.fileSystemRepresentation;
+        size_t fmLen = fmPath ? strlen(fmPath) + 1 : 0;
+        NSError *fmErr = nil;
+        uint64_t fmScratch = 0;
+        uint64_t fmAlloc[8] = {0x1000, 0, 0, 0, 0, 0, 0, 0};
+        BOOL fmAllocOK = fmLen && krw_duo_general_call_name("malloc",
+            fmAlloc, &fmScratch, &fmErr) && fmScratch;
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"FILEMAP path=%@ len=%zu allocOK=%d scratch=0x%llx",
+            hookPath, fmLen, fmAllocOK, (unsigned long long)fmScratch]);
+        if (fmAllocOK) {
+            (void)krw_duo_general_write(fmScratch, fmPath, fmLen, &fmErr);
+            uint64_t fmOpenArgs[8] = {fmScratch, 0, 0, 0, 0, 0, 0, 0};
+            uint64_t fmFd = ~0ULL;
+            EPMsgbuf mbOpen = EPMsgbufSnapshot(kernel);
+            BOOL fmOpenOK = krw_duo_general_call_name("open", fmOpenArgs,
+                                                      &fmFd, &fmErr);
+            EPLogMsgbufDelta(kernel, mbOpen, @"FILEMAP_OPEN");
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"FILEMAP open callOK=%d fd=0x%llx err=%@",
+                fmOpenOK, (unsigned long long)fmFd,
+                fmErr.localizedDescription ?: @"none"]);
+            if (fmOpenOK && (int)fmFd >= 0) {
+                uint64_t fmMapArgs[8] = {0, 0x8000, 5 /* R|X */,
+                    2 /* MAP_PRIVATE */, (uint64_t)(uint32_t)fmFd, 0, 0, 0};
+                uint64_t fmAddr = 0;
+                EPMsgbuf mbMap = EPMsgbufSnapshot(kernel);
+                BOOL fmMapOK = krw_duo_general_call_name("mmap", fmMapArgs,
+                                                         &fmAddr, &fmErr);
+                EPLogMsgbufDelta(kernel, mbMap, @"FILEMAP_MMAP");
+                uint8_t fmHdr[4] = {0};
+                (void)krw_duo_general_read(fmAddr, fmHdr, 4, &fmErr);
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"FILEMAP mmap callOK=%d addr=0x%llx magic=0x%08x err=%@",
+                    fmMapOK, (unsigned long long)fmAddr,
+                    (unsigned)(fmHdr[0] | (fmHdr[1] << 8) |
+                               (fmHdr[2] << 16) | (fmHdr[3] << 24)),
+                    fmErr.localizedDescription ?: @"none"]);
+                if (fmMapOK && fmAddr && fmAddr <= 0x00007fffffffffffULL) {
+                    uint64_t fmMarker = fmAddr + funcOff;
+                    uint64_t fmRet = 0;
+                    EPMsgbuf mbCall = EPMsgbufSnapshot(kernel);
+                    BOOL fmCallOK = krw_duo_general_call_address(fmMarker,
+                        NULL, &fmRet, &fmErr);
+                    EPLogMsgbufDelta(kernel, mbCall, @"FILEMAP_CALL");
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"FILEMAP call addr=0x%llx callOK=%d ret=0x%llx err=%@",
+                        (unsigned long long)fmMarker, fmCallOK,
+                        (unsigned long long)fmRet,
+                        fmErr.localizedDescription ?: @"none"]);
+                }
+            }
+        }
+    }
+
+    {
         /* Alternative path: Hvrizxn itself fetches SpringBoard's task port
          * (get_task_with_flavor MAC hook) and drives mach_vm_remap with
          * target_task = sbPortLocal, source_task = self. */
