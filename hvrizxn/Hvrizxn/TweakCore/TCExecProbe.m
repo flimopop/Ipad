@@ -3459,51 +3459,97 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
         (!protectCalled || protectRet == 0);
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"EPREMAP skip remap marker (mappedExec=%d csm=%u prot=0x%x); "
-        @"running EPANON anon-page exec test",
+        @"probing TXM allowsInvalidCode for SpringBoard",
         mappedExec, (postFlags & EPFlagCSMAssociated) ? 1 : 0, prot]);
     uint64_t markerRet = 0;
     BOOL markerOK = NO;
     {
-        NSError *ae = nil;
-        uint64_t mmapArgs[8] = {0, 0x4000, 3 /* RW */,
-            0x1002 /* PRIVATE|ANON */, (uint64_t)-1, 0, 0, 0};
-        uint64_t mapAddr = 0;
-        BOOL mapOK = krw_duo_general_call_name("mmap", mmapArgs, &mapAddr,
-                                               &ae);
+        /* Reproduce cs_allow_invalid's TXM effect for SpringBoard's address
+         * space: pmap->txm_addr_space (+0x88) -> TXMAddressSpace_t, whose
+         * allowsInvalidCode bit is bit0 of the word at +0x30 (txm.c
+         * txm_address_space_debugged). */
+        uint64_t pmapRaw = 0, pmap = 0, txmRaw = 0, txm = 0, allows = 0;
+        (void)EPRead(kernel, map + 0x58, &pmapRaw, 8);
+        pmap = EPNormalizePointer(pmapRaw);
+        if (EPIsValidKernelVA(pmap))
+            (void)EPRead(kernel, pmap + 0x88, &txmRaw, 8);
+        txm = EPNormalizePointer(txmRaw);
+        BOOL txmRead = EPIsValidKernelVA(txm) &&
+            EPRead(kernel, txm + 0x30, &allows, 8);
         TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"EPANON mmap ok=%d addr=0x%llx err=%@", mapOK,
-            (unsigned long long)mapAddr,
-            ae.localizedDescription ?: @"none"]);
-        if (mapOK && mapAddr && mapAddr <= 0x00007fffffffffffULL) {
-            uint64_t aentry = 0;
-            uint32_t aflags = 0, ascan = 0;
-            BOOL afound = EPFindEntry(kernel, map, mapAddr, &aentry, &aflags,
-                                      &ascan);
-            if (afound) {
+            @"EPXTM map=0x%llx pmap=0x%llx txm=0x%llx read=%d "
+            @"allows=0x%llx bit0=%llu",
+            (unsigned long long)map, (unsigned long long)pmap,
+            (unsigned long long)txm, txmRead,
+            (unsigned long long)allows, (unsigned long long)(allows & 1)]);
+        if (txmRead && (allows & 1) == 0) {
+            uint64_t leaf = 0;
+            BOOL leafOK = EPKernelLeafInfo(kernel, txm + 0x30, &leaf);
+            BOOL directWritable = leafOK && (((leaf >> 7) & 1) == 0);
+            uint64_t leafPA = leafOK ?
+                ((leaf & EP_PTE_PAGE_MASK) | ((txm + 0x30) & 0x3fffULL)) : 0;
+            uint64_t alias = leafPA ? EPPhysToVA(kernel, leafPA) : 0;
+            uint64_t aliasLeaf = 0;
+            BOOL aliasOK = alias &&
+                EPKernelLeafInfo(kernel, alias, &aliasLeaf);
+            BOOL aliasWritable = aliasOK && (((aliasLeaf >> 7) & 1) == 0);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPXTM leafOK=%d leaf=0x%llx directWritable=%d leafPA=0x%llx "
+                @"alias=0x%llx aliasOK=%d aliasLeaf=0x%llx aliasWritable=%d",
+                leafOK, (unsigned long long)leaf, directWritable,
+                (unsigned long long)leafPA, (unsigned long long)alias,
+                aliasOK, (unsigned long long)aliasLeaf, aliasWritable]);
+            uint64_t newAllows = allows | 1ULL;
+            if (directWritable) {
+                BOOL w = [kernel kmax64:txm + 0x30 value:newAllows];
+                uint64_t back = 0;
+                (void)EPRead(kernel, txm + 0x30, &back, 8);
                 TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"EPANON entry=0x%llx scanned=%u %@",
-                    (unsigned long long)aentry, ascan,
-                    EPDescribeFlags(aflags)]);
-                uint32_t aold = 0, anew = 0;
-                BOOL apatch = EPPatchEntryFlags(kernel, aentry, &aold, &anew);
-                uint64_t aback = 0;
-                (void)EPRead(kernel, aentry + EPEntryFlagsOffset, &aback, 8);
+                    @"EPXTM write direct ok=%d back=0x%llx bit0=%llu",
+                    w, (unsigned long long)back,
+                    (unsigned long long)(back & 1)]);
+                if (back & 1) allows = back;
+            } else if (aliasWritable) {
+                BOOL w = [kernel kmax64:alias value:newAllows];
+                uint64_t back = 0;
+                (void)EPRead(kernel, txm + 0x30, &back, 8);
                 TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"EPANON patch ok=%d old=0x%x new=0x%x back=0x%x %@",
-                    apatch, aold, anew, (uint32_t)aback,
-                    EPDescribeFlags((uint32_t)aback)]);
-                if (apatch) {
-                    BOOL wrote = krw_duo_general_write(mapAddr, kEPPayload,
-                                                       sizeof(kEPPayload), &ae);
-                    uint8_t rd[8] = {0};
-                    NSError *re = nil;
-                    BOOL rdOK = krw_duo_general_read(mapAddr, rd, 8, &re);
-                    uint64_t rdb = 0;
-                    memcpy(&rdb, rd, 8);
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"EPANON wrote=%d readOK=%d back=0x%016llx err=%@",
-                        wrote, rdOK, (unsigned long long)rdb,
-                        ae.localizedDescription ?: @"none"]);
+                    @"EPXTM write alias ok=%d back=0x%llx bit0=%llu",
+                    w, (unsigned long long)back,
+                    (unsigned long long)(back & 1)]);
+                if (back & 1) allows = back;
+            } else {
+                TCTweakCoreWatcherLog(@"EPXTM page not writable in checked mappings; skip write");
+            }
+        }
+        if ((allows & 1) == 0) {
+            TCTweakCoreWatcherLog(@"EPANON skipped: TXM allowsInvalidCode=0");
+        } else {
+            NSError *ae = nil;
+            uint64_t mmapArgs[8] = {0, 0x4000, 3 /* RW */,
+                0x1002 /* PRIVATE|ANON */, (uint64_t)-1, 0, 0, 0};
+            uint64_t mapAddr = 0;
+            BOOL mapOK = krw_duo_general_call_name("mmap", mmapArgs, &mapAddr,
+                                                   &ae);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPANON mmap ok=%d addr=0x%llx err=%@", mapOK,
+                (unsigned long long)mapAddr,
+                ae.localizedDescription ?: @"none"]);
+            if (mapOK && mapAddr && mapAddr <= 0x00007fffffffffffULL) {
+                EPMsgbuf mbW = EPMsgbufSnapshot(kernel);
+                BOOL wrote = krw_duo_general_write(mapAddr, kEPPayload,
+                                                   sizeof(kEPPayload), &ae);
+                EPLogMsgbufDelta(kernel, mbW, @"EPANON_WRITE");
+                uint8_t rd[8] = {0};
+                NSError *re = nil;
+                BOOL rdOK = krw_duo_general_read(mapAddr, rd, 8, &re);
+                uint64_t rdb = 0;
+                memcpy(&rdb, rd, 8);
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPANON wrote=%d readOK=%d back=0x%016llx err=%@",
+                    wrote, rdOK, (unsigned long long)rdb,
+                    ae.localizedDescription ?: @"none"]);
+                if (wrote) {
                     uint64_t protArgs[8] = {(uint64_t)sbTaskPort, mapAddr,
                         0x4000, 0, VM_PROT_READ | VM_PROT_EXECUTE,
                         0, 0, 0};
@@ -3513,16 +3559,26 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
                     BOOL pOK = krw_duo_general_call_name("mach_vm_protect",
                         protArgs, &pRet, &pe);
                     EPLogMsgbufDelta(kernel, mbP, @"EPANON_PROT");
-                    uint64_t aback2 = 0;
-                    (void)EPRead(kernel, aentry + EPEntryFlagsOffset,
-                                 &aback2, 8);
                     TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"EPANON protect ok=%d ret=0x%x post=0x%x %@",
-                        pOK, (uint32_t)pRet, (uint32_t)aback2,
-                        EPDescribeFlags((uint32_t)aback2)]);
-                    if (pOK && (uint32_t)pRet == 0 &&
-                        (((uint32_t)aback2 & EPFlagProtMask) >> EPFlagProtShift) ==
-                            (VM_PROT_READ | VM_PROT_EXECUTE)) {
+                        @"EPANON protect ok=%d ret=0x%x err=%@",
+                        pOK, (uint32_t)pRet,
+                        pe.localizedDescription ?: @"none"]);
+                    uint64_t aentry = 0;
+                    uint32_t aflags = 0, ascan = 0;
+                    BOOL afound = EPFindEntry(kernel, map, mapAddr, &aentry,
+                                              &aflags, &ascan);
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"EPANON entry found=%d entry=0x%llx scanned=%u %@",
+                        afound, (unsigned long long)aentry, ascan,
+                        EPDescribeFlags(aflags)]);
+                    uint32_t aprot =
+                        (aflags & EPFlagProtMask) >> EPFlagProtShift;
+                    BOOL execReady = pOK && (uint32_t)pRet == 0 && afound &&
+                        (aflags & EPFlagXNUUserDebug) &&
+                        (aprot & VM_PROT_EXECUTE);
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"EPANON execReady=%d", execReady]);
+                    if (execReady) {
                         uint64_t ares = 0;
                         NSError *ce = nil;
                         BOOL cOK = krw_duo_general_call_address(mapAddr, NULL,
@@ -3540,9 +3596,6 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
                         }
                     }
                 }
-            } else {
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"EPANON entry lookup failed scanned=%u", ascan]);
             }
         }
     }
