@@ -2289,6 +2289,86 @@ static void EPRemoteTrySandboxInit(uint64_t va) {
     }
 }
 
+/* SpringBoard's per-task mach trap filter mask lives at proc_ro+0x50
+ * (task_ro_data.task_filters.mach_trap_filter_mask). bsd_arm64.c calls the
+ * Sandbox mach-trap callback only when bit `call_number` is clear, so setting
+ * bit 45 makes SpringBoard's task_for_pid skip the Protobox syscall-mach
+ * policy. The mask buffer sits in the read-only zalloc submap: its direct
+ * kernel mapping is RO, but XNU writes RO zones through the physical-aperture
+ * alias (phystokv(pa)); we verify that alias PTE is writable before using it. */
+static BOOL EPPatchSpringBoardMachTrap45(TCKernel *kernel) {
+    TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
+    if (!sb || !sb.procAddress) {
+        TCTweakCoreWatcherLog(@"EPTRAP SpringBoard proc missing");
+        return NO;
+    }
+    uint64_t procRO = 0, rawMask = 0;
+    if (!EPRead(kernel, sb.procAddress + 0x18, &procRO, 8)) {
+        TCTweakCoreWatcherLog(@"EPTRAP proc_ro unreadable");
+        return NO;
+    }
+    procRO = EPNormalizePointer(procRO);
+    if (!EPIsKernelPointer(procRO) ||
+        !EPRead(kernel, procRO + 0x50, &rawMask, 8)) {
+        TCTweakCoreWatcherLog(@"EPTRAP mach trap mask pointer unreadable");
+        return NO;
+    }
+    uint64_t mask = EPNormalizePointer(rawMask);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTRAP sb=%d proc=0x%llx ro=0x%llx trapMaskRaw=0x%llx norm=0x%llx",
+        sb.pid, (unsigned long long)sb.procAddress,
+        (unsigned long long)procRO, (unsigned long long)rawMask,
+        (unsigned long long)mask]);
+    if (!EPIsKernelPointer(mask)) return NO;
+    uint8_t bytes[16] = {0};
+    BOOL bytesOK = EPRead(kernel, mask, bytes, sizeof(bytes));
+    uint64_t q0 = 0, q1 = 0;
+    memcpy(&q0, bytes, 8);
+    memcpy(&q1, bytes + 8, 8);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTRAP mask bytesOK=%d q0=0x%016llx q1=0x%016llx bit44=%u bit45=%u bit46=%u",
+        bytesOK, (unsigned long long)q0, (unsigned long long)q1,
+        (unsigned)((bytes[5] >> 4) & 1),
+        (unsigned)((bytes[5] >> 5) & 1),
+        (unsigned)((bytes[5] >> 6) & 1)]);
+    if (!bytesOK) return NO;
+    const unsigned bit = 45;
+    const size_t byteIdx = bit / 8; /* 5 */
+    const uint8_t bitVal = (uint8_t)(1u << (bit % 8)); /* 0x20 */
+    if (bytes[byteIdx] & bitVal) {
+        TCTweakCoreWatcherLog(@"EPTRAP bit45 already set");
+        return YES;
+    }
+    uint64_t pte = 0;
+    BOOL pteOK = EPKernelLeafInfo(kernel, mask + byteIdx, &pte);
+    BOOL directRW = pteOK && ((pte >> 7) & 1) == 0;
+    uint64_t pa = 0;
+    NSString *why = nil;
+    BOOL walkOK = EPKernelVAToPA(kernel, mask + byteIdx, &pa, &why);
+    uint64_t page = walkOK ? (pa & ~0x3fffULL) : 0;
+    uint64_t alias = page ? EPApertureAlias(kernel, page) : 0;
+    uint64_t apte = 0;
+    BOOL apteOK = alias && EPKernelLeafInfo(kernel, alias, &apte);
+    BOOL aliasRW = apteOK && ((apte >> 7) & 1) == 0;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTRAP walkOK=%d pa=0x%llx page=0x%llx alias=0x%llx pte=0x%llx directRW=%d apte=0x%llx aliasRW=%d why=%@",
+        walkOK, (unsigned long long)pa, (unsigned long long)page,
+        (unsigned long long)alias, (unsigned long long)pte, directRW,
+        (unsigned long long)apte, aliasRW, why ?: @"none"]);
+    if (!alias || !aliasRW) {
+        TCTweakCoreWatcherLog(@"EPTRAP no writable aperture alias; mask untouched");
+        return NO;
+    }
+    uint8_t value = (uint8_t)(bytes[byteIdx] | bitVal);
+    BOOL wrote = EPWriteKernelRO(kernel, mask + byteIdx, &value, 1);
+    uint8_t back = 0;
+    BOOL backOK = EPRead(kernel, mask + byteIdx, &back, 1);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTRAP bit45 aperture write wrote=%d backOK=%d byte=0x%02x bit45=%u",
+        wrote, backOK, back, (unsigned)((back & bitVal) ? 1 : 0)]);
+    return wrote && backOK && (back & bitVal);
+}
+
 /* Cross-task executable remap test: remap TweakCoreHook.dylib's __TEXT
  * segment from Hvrizxn into SpringBoard via mach_vm_remap (no file_check_mmap
  * / F_CHECK_LV hook in this path). Requires a task port for Hvrizxn obtained
@@ -2456,6 +2536,12 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
                 lflags]);
             return NO;
         }
+    }
+
+    {
+        BOOL trapPatched = EPPatchSpringBoardMachTrap45(kernel);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTRAP patch result=%d", trapPatched]);
     }
 
     NSError *e = nil;
