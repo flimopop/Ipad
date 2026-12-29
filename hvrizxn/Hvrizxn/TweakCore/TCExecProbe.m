@@ -1602,7 +1602,9 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                         found, sigMaskOff]);
                     uint64_t savedAddrs[24] = {0};
                     uint32_t savedMasks[24] = {0};
+                    uint32_t expectMasks[24] = {0};
                     int savedCount = 0;
+                    uint64_t mainThr = 0;
                     if (found) {
                         uint64_t listHead = helperTask + duoOff->task_threads;
                         uint64_t scan = 0;
@@ -1610,6 +1612,7 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                         for (int i = 0; i < 24 && scan; ++i) {
                             uint64_t thr = EPNormalizePointer(scan);
                             if (!EPIsKernelPointer(thr)) break;
+                            if (i == 0) mainThr = thr;
                             uint64_t uth = thr + duoOff->thread_size;
                             uint64_t maskAddr = uth + sigMaskOff;
                             uint32_t mask = 0;
@@ -1617,9 +1620,10 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                             BOOL isMe = (thr == myThr);
                             savedAddrs[savedCount] = maskAddr;
                             savedMasks[savedCount] = mask;
-                            savedCount++;
                             uint32_t nm = isMe ? (mask & ~stopBit)
                                                : (mask | stopBit);
+                            expectMasks[savedCount] = nm;
+                            savedCount++;
                             if (nm != mask) {
                                 (void)[kernel writeBuffer:maskAddr
                                                      input:&nm size:4];
@@ -1634,11 +1638,19 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                             scan = next;
                         }
                     }
+                    int readbackOK = 0;
+                    for (int i = 0; i < savedCount; ++i) {
+                        uint32_t back = 0;
+                        (void)EPRead(kernel, savedAddrs[i], &back, 4);
+                        if (back == expectMasks[i]) readbackOK++;
+                    }
                     free(snapB);
                     free(snapU);
                     TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"TCVMPROBE SELF helper masksSet=%d calling ptrace now",
-                        savedCount]);
+                        @"TCVMPROBE SELF helper masksSet=%d readbackOK=%d mainThr=0x%llx myThr=0x%llx calling ptrace now",
+                        savedCount, readbackOK,
+                        (unsigned long long)mainThr,
+                        (unsigned long long)myThr]);
                     errno = 0;
                     int r = ptrace(14 /* PT_ATTACHEXC */, getpid(), NULL, 0);
                     int e = errno;
@@ -1666,8 +1678,8 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                         @"TCVMPROBE SELF helper masks restored");
                 });
             }
-            for (int tick = 0; tick < 12; ++tick) {
-                usleep(100000);
+            for (int tick = 0; tick < 75; ++tick) {
+                usleep(20000);
                 uint64_t curAllows = 0;
                 (void)EPRead(kernel, txm + 0x30, &curAllows, 8);
                 if (curAllows & 1) allowsWord = curAllows;
