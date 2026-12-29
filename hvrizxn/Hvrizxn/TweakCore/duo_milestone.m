@@ -10434,6 +10434,7 @@ typedef struct {
     int errorCode;
     char errorMessage[512];
     pid_t targetPID;
+    uint64_t targetThread;
     uint64_t generation;
     uint64_t callStackTop;
     pthread_t thread;
@@ -10586,6 +10587,7 @@ static BOOL RCDuoGeneralSessionLoop(
 
     pthread_mutex_lock(&gRCDuoGeneral.mutex);
     gRCDuoGeneral.targetPID = targetPID;
+    gRCDuoGeneral.targetThread = targetThread;
     gRCDuoGeneral.ready = YES;
     gRCDuoGeneral.everReady = YES;
     gRCDuoGeneral.active = YES;
@@ -11660,6 +11662,7 @@ BOOL krw_duo_general_session_start(krw_log_block_t logger,
     gRCDuoGeneral.errorCode = 0;
     gRCDuoGeneral.errorMessage[0] = '\0';
     gRCDuoGeneral.targetPID = 0;
+    gRCDuoGeneral.targetThread = 0;
     gRCDuoGeneral.generation = 0;
     gRCDuoGeneralLogger = logger;
     int createResult = pthread_create(&gRCDuoGeneral.thread, NULL,
@@ -11763,6 +11766,14 @@ uint64_t krw_duo_general_stack_top(void) {
     uint64_t top = gRCDuoGeneral.callStackTop;
     pthread_mutex_unlock(&gRCDuoGeneral.mutex);
     return top;
+}
+
+uint64_t krw_duo_general_target_thread(void) {
+    pthread_once(&gRCDuoGeneralInitOnce, RCDuoGeneralInitOnce);
+    pthread_mutex_lock(&gRCDuoGeneral.mutex);
+    uint64_t thread = gRCDuoGeneral.targetThread;
+    pthread_mutex_unlock(&gRCDuoGeneral.mutex);
+    return thread;
 }
 
 static BOOL RCDuoGeneralSubmit(RCDuoGeneralCommandKind kind, const char *name,

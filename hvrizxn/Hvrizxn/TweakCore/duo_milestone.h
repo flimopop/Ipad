@@ -191,6 +191,7 @@ FOUNDATION_EXPORT BOOL krw_duo_general_session_active(void);
 FOUNDATION_EXPORT pid_t krw_duo_general_session_pid(void);
 FOUNDATION_EXPORT uint64_t krw_duo_general_session_generation(void);
 FOUNDATION_EXPORT uint64_t krw_duo_general_stack_top(void);
+FOUNDATION_EXPORT uint64_t krw_duo_general_target_thread(void);
 FOUNDATION_EXPORT BOOL krw_duo_general_call_name(
     const char *name, const uint64_t * _Nullable args,
     uint64_t * _Nullable result, NSError **error);
