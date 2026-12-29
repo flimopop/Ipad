@@ -1558,6 +1558,8 @@ static BOOL EPTextPatchProbe(TCKernel *kernel, uint64_t selfProc) {
     return NO;
 }
 
+static void EPScanTrapMaskCandidates(TCKernel *kernel);
+
 BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
     TCKernel *kernel = TCKernel.shared;
     if (!kernel.ready) {
