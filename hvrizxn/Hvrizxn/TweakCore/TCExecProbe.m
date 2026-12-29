@@ -1306,6 +1306,29 @@ BOOL EPReadProcTXMAllows(TCKernel *kernel, uint64_t procAddress,
     return YES;
 }
 
+static void *EPExceptionWaiterThread(void *arg) {
+    mach_port_t port = (mach_port_t)(uintptr_t)arg;
+    for (int i = 0; i < 200; ++i) {
+        uint8_t buf[2048] = {0};
+        mach_msg_header_t *h = (mach_msg_header_t *)buf;
+        kern_return_t kr = mach_msg(h, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                    0, sizeof(buf), port, 4000,
+                                    MACH_PORT_NULL);
+        if (kr != KERN_SUCCESS) {
+            if (kr == MACH_RCV_TIMED_OUT) continue;
+            usleep(10000);
+            continue;
+        }
+        uint32_t *w = (uint32_t *)(h + 1);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPEXC received msg_id=0x%x size=%u w0=0x%x w1=0x%x w2=0x%x w3=0x%x (thread parked, no reply)",
+            h->msgh_id, h->msgh_size, w[0], w[1], w[2], w[3]]);
+        /* Deliberately do not reply: the faulting thread stays parked in
+         * exception, keeping the process alive for diagnosis. */
+    }
+    return NULL;
+}
+
 BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
     TCKernel *kernel = TCKernel.shared;
     if (!kernel.ready) {
@@ -1571,6 +1594,31 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                         }
                     }
                     usleep(300000);
+                    mach_port_options_t excOpts = {0};
+                    excOpts.flags = MPO_INSERT_SEND_RIGHT | MPO_EXCEPTION_PORT;
+                    mach_port_t excPort = MACH_PORT_NULL;
+                    kern_return_t excCreate = mach_port_construct(
+                        mach_task_self(), &excOpts, 0, &excPort);
+                    kern_return_t excSet = KERN_FAILURE;
+                    if (excCreate == KERN_SUCCESS) {
+                        excSet = task_set_exception_ports(mach_task_self(),
+                            EXC_MASK_SOFTWARE | EXC_MASK_GUARD |
+                            EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION |
+                            EXC_MASK_BREAKPOINT | EXC_MASK_ARITHMETIC,
+                            excPort,
+                            EXCEPTION_STATE | MACH_EXCEPTION_CODES,
+                            ARM_THREAD_STATE64);
+                        pthread_t waiter;
+                        int wcr = pthread_create(&waiter, NULL,
+                            EPExceptionWaiterThread,
+                            (void *)(uintptr_t)excPort);
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"EPEXC setup create=0x%x set=0x%x port=%u waiter=%d",
+                            excCreate, excSet, (unsigned)excPort, wcr]);
+                    } else {
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"EPEXC setup construct failed 0x%x", excCreate]);
+                    }
                     uint32_t *snapB = calloc(winWords, sizeof(uint32_t));
                     uint32_t *snapU = calloc(winWords, sizeof(uint32_t));
                     uint32_t sigMaskOff = 0;
@@ -1769,6 +1817,7 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                         back == savedPptrRaw]);
                 }
                 if (observedRet != -999) break;
+                if (allowsWord & 1) break;
             }
             if ((allowsWord & 1) == 0) {
                 EPMsgbuf tmPre = EPMsgbufSnapshot(kernel);
