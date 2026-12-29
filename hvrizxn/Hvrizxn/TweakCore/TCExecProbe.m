@@ -11,6 +11,7 @@
 #import "offsets_24a94425.h"
 #import <dlfcn.h>
 #import <errno.h>
+#import <fcntl.h>
 #import <limits.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -4207,6 +4208,35 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
         return NO;
     }
 
+    BOOL epAdhocSource = NO;
+    {
+        NSString *adhocPath = [NSHomeDirectory()
+            stringByAppendingPathComponent:@"Documents/adhoc_hook.dylib"];
+        int afd = open(adhocPath.fileSystemRepresentation, 0);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPADHOC path=%@ fd=%d", adhocPath, afd]);
+        if (afd >= 0) {
+            EPMsgbuf mbAdhoc = EPMsgbufSnapshot(kernel);
+            errno = 0;
+            void *amap = mmap(NULL, 0x8000, PROT_READ | PROT_EXEC,
+                              MAP_PRIVATE, afd, 0);
+            int aerr = errno;
+            EPLogMsgbufDelta(kernel, mbAdhoc, @"EPADHOC_MMAP");
+            close(afd);
+            uint32_t amagic = 0;
+            if (amap != MAP_FAILED) memcpy(&amagic, amap, 4);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPADHOC mmap=%p errno=%d magic=0x%08x", amap, aerr,
+                amagic]);
+            if (amap != MAP_FAILED && amagic == 0xfeedfacf) {
+                alignedSrc = (uint64_t)(uintptr_t)amap;
+                mapSize = 0x8000;
+                funcOff = 0x4000;
+                epAdhocSource = YES;
+            }
+        }
+    }
+
     {
         /* Direct file-backed mapping test in the target: mmap the signed
          * TweakCoreHook.dylib file PROT_READ|PROT_EXEC (bypassing dyld's
@@ -4625,8 +4655,11 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             uint32_t newF = oldF;
             newF = (newF & ~(uint32_t)(EPFlagProtMask | EPFlagMaxProtMask)) |
                 (5u << EPFlagProtShift) | (7u << EPFlagMaxProtShift);
-            newF &= ~(uint32_t)(EPFlagCSMAssociated |
-                EPFlagResilientCodesign | EPFlagXNUUserDebug);
+            newF &= ~(uint32_t)(EPFlagResilientCodesign |
+                EPFlagXNUUserDebug);
+            if (!epAdhocSource) {
+                newF &= ~(uint32_t)EPFlagCSMAssociated;
+            }
             uint64_t newWord = (oldWord & 0xffffffff00000000ULL) |
                 (uint64_t)newF;
             BOOL wrote = NO;
@@ -4644,8 +4677,8 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             uint64_t backWord = 0;
             (void)EPRead(kernel, mEntry + EPEntryFlagsOffset, &backWord, 8);
             TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"EPVMEXEC patch entry=0x%llx old=0x%x new=0x%x wrote=%d back=0x%x",
-                (unsigned long long)mEntry, oldF, newF, wrote,
+                @"EPVMEXEC patch entry=0x%llx adhoc=%d old=0x%x new=0x%x wrote=%d back=0x%x",
+                (unsigned long long)mEntry, epAdhocSource, oldF, newF, wrote,
                 (uint32_t)backWord]);
             uint64_t vmRet = 0;
             NSError *vmErr = nil;
