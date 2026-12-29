@@ -3363,6 +3363,319 @@ static void EPFortniteProbe(TCKernel *kernel) {
         EPProcMemProbe(kernel, sb.procAddress, "SpringBoard");
 }
 
+static uint64_t EPReconParseHex(NSString *s) {
+    const char *c = s.UTF8String ?: "";
+    return strtoull(c, NULL, 16);
+}
+
+static TCProcessInfo *EPReconFindProcess(NSString *who) {
+    if (!who.length) return nil;
+    const char *c = who.UTF8String;
+    char *end = NULL;
+    long pidv = strtol(c, &end, 10);
+    if (end && *end == 0 && pidv > 1) {
+        TCProcessInfo *pi = [TCProcess.shared processForPID:(pid_t)pidv];
+        if (pi) return pi;
+    }
+    TCProcessInfo *exact = [TCProcess.shared processNamed:who];
+    if (exact) return exact;
+    NSString *needle = who.lowercaseString;
+    TCProcessInfo *best = nil;
+    for (TCProcessInfo *pi in [TCProcess.shared allProcesses]) {
+        NSString *ln = (pi.name ?: @"").lowercaseString;
+        if ([ln isEqualToString:needle]) return pi;
+        if (!best && ln.length && [ln containsString:needle]) best = pi;
+    }
+    return best;
+}
+
+static BOOL EPReconProcMap(TCKernel *kernel, TCProcessInfo *pi,
+                           uint64_t *mapOut, uint64_t *pmapOut) {
+    if (!pi || !pi.procAddress) return NO;
+    BOOL fromRO = NO;
+    uint64_t task = EPTaskForProc(kernel, pi.procAddress, &fromRO);
+    uint64_t map = task ? EPMapForTask(kernel, task) : 0;
+    if (!EPIsValidKernelVA(map)) return NO;
+    uint64_t pmapRaw = 0;
+    if (!EPRead(kernel, map + 0x58, &pmapRaw, 8)) return NO;
+    uint64_t pmap = EPNormalizePointer(pmapRaw);
+    if (!EPIsValidKernelVA(pmap)) return NO;
+    if (mapOut) *mapOut = map;
+    if (pmapOut) *pmapOut = pmap;
+    return YES;
+}
+
+/* Quiet user-VA walk for recon (no EPTP log lines per page). */
+static BOOL EPReconUserVAToPA(TCKernel *kernel, uint64_t pmap, uint64_t va,
+                              uint64_t *paOut, uint64_t *leafOut) {
+    if (!pmap || !paOut) return NO;
+    uint64_t tteRaw = 0, ttep = 0;
+    if (!EPRead(kernel, pmap, &tteRaw, 8) ||
+        !EPRead(kernel, pmap + 8, &ttep, 8)) return NO;
+    uint64_t rootVA = EPNormalizePointer(tteRaw);
+    if (!EPIsKernelPointer(rootVA)) {
+        rootVA = EPPhysToVA(kernel, ttep & 0x0000ffffffffc000ULL);
+    }
+    if (!EPIsKernelPointer(rootVA)) return NO;
+    uint64_t l2 = (va >> 25) & 0x7ffULL;
+    uint64_t l3 = (va >> 14) & 0x7ffULL;
+    uint64_t idx6 = (va >> 36) & 0x3fULL;
+    uint64_t idx11 = (va >> 36) & 0x7ffULL;
+    uint64_t candidates[2] = { idx6, idx11 };
+    uint64_t e1 = 0;
+    BOOL haveE1 = NO;
+    for (int i = 0; i < 2; ++i) {
+        if (i == 1 && candidates[1] == candidates[0]) break;
+        uint64_t entry = 0;
+        if (!EPRead(kernel, rootVA + candidates[i] * 8, &entry, 8)) continue;
+        if ((entry & 3) == 1 || (entry & 3) == 3) {
+            e1 = entry;
+            haveE1 = YES;
+            break;
+        }
+    }
+    if (!haveE1) return NO;
+    if ((e1 & 3) == 1) {
+        *paOut = (e1 & 0x0000fff000000000ULL) | (va & ((1ULL << 36) - 1));
+        if (leafOut) *leafOut = e1;
+        return YES;
+    }
+    uint64_t t2 = EPPhysToVA(kernel, e1 & 0x0000ffffffffc000ULL);
+    uint64_t e2 = 0;
+    if (!t2 || !EPRead(kernel, t2 + l2 * 8, &e2, 8)) return NO;
+    if ((e2 & 3) == 1) {
+        *paOut = (e2 & 0x0000fffffe000000ULL) | (va & ((1ULL << 25) - 1));
+        if (leafOut) *leafOut = e2;
+        return YES;
+    }
+    if ((e2 & 3) != 3) return NO;
+    uint64_t t3 = EPPhysToVA(kernel, e2 & 0x0000ffffffffc000ULL);
+    uint64_t e3 = 0;
+    if (!t3 || !EPRead(kernel, t3 + l3 * 8, &e3, 8)) return NO;
+    if ((e3 & 3) != 3) return NO;
+    *paOut = (e3 & 0x0000ffffffffc000ULL) | (va & 0x3fffULL);
+    if (leafOut) *leafOut = e3;
+    return YES;
+}
+
+static NSString *EPReconReadMem(TCKernel *kernel, uint64_t pmap, uint64_t va,
+                                uint64_t size, NSString *outPath) {
+    if (size == 0 || size > (96ULL << 20))
+        return @"ERR R size out of range (max 0x6000000)";
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)size];
+    if (!data) return @"ERR R alloc failed";
+    uint8_t *buf = data.mutableBytes;
+    uint64_t done = 0, okPages = 0, missPages = 0;
+    while (done < size) {
+        uint64_t cur = va + done;
+        uint64_t page = cur & ~0x3fffULL;
+        size_t off = (size_t)(cur & 0x3fffULL);
+        size_t chunk = 0x4000 - off;
+        if ((uint64_t)chunk > size - done) chunk = (size_t)(size - done);
+        uint64_t pa = 0, leaf = 0;
+        if (EPReconUserVAToPA(kernel, pmap, page, &pa, &leaf)) {
+            uint64_t alias = EPPhysToVA(kernel, pa & ~0x3fffULL);
+            if (alias && EPRead(kernel, alias + off, buf + done, chunk)) {
+                okPages++;
+                done += chunk;
+                continue;
+            }
+        }
+        missPages++;
+        memset(buf + done, 0, chunk);
+        done += chunk;
+    }
+    BOOL w = [data writeToFile:outPath atomically:YES];
+    return [NSString stringWithFormat:
+        @"R va=0x%llx size=0x%llx okPages=%llu missPages=%llu file=%@ write=%d",
+        (unsigned long long)va, (unsigned long long)size,
+        (unsigned long long)okPages, (unsigned long long)missPages,
+        outPath.lastPathComponent, w];
+}
+
+static NSString *EPReconWriteMem(TCKernel *kernel, uint64_t pmap, uint64_t va,
+                                 const uint8_t *src, size_t size) {
+    uint64_t done = 0, okPages = 0, roBlocked = 0, walkFail = 0;
+    while (done < size) {
+        uint64_t cur = va + done;
+        uint64_t page = cur & ~0x3fffULL;
+        size_t off = (size_t)(cur & 0x3fffULL);
+        size_t chunk = 0x4000 - off;
+        if (chunk > size - done) chunk = size - done;
+        uint64_t pa = 0, leaf = 0;
+        if (!EPReconUserVAToPA(kernel, pmap, page, &pa, &leaf)) {
+            walkFail++;
+            break;
+        }
+        uint64_t alias = EPPhysToVA(kernel, pa & ~0x3fffULL);
+        if (!alias) {
+            walkFail++;
+            break;
+        }
+        uint64_t apte = 0;
+        if (!EPKernelLeafInfo(kernel, alias, &apte) || ((apte >> 7) & 1)) {
+            roBlocked++;
+            break;
+        }
+        if (![kernel writeBuffer:alias + off input:src + done size:chunk]) {
+            walkFail++;
+            break;
+        }
+        size_t vlen = chunk < 64 ? chunk : 64;
+        uint8_t verify[64] = {0};
+        if (EPRead(kernel, alias + off, verify, vlen) &&
+            memcmp(verify, src + done, vlen) != 0) {
+            return [NSString stringWithFormat:
+                @"W va=0x%llx verifyMismatch at written=0x%llx",
+                (unsigned long long)va, (unsigned long long)done];
+        }
+        okPages++;
+        done += chunk;
+    }
+    return [NSString stringWithFormat:
+        @"W va=0x%llx written=0x%llx/0x%zx okPages=%llu roBlocked=%llu walkFail=%llu",
+        (unsigned long long)va, (unsigned long long)done, size,
+        (unsigned long long)okPages, (unsigned long long)roBlocked,
+        (unsigned long long)walkFail];
+}
+
+static NSString *EPReconMapList(TCKernel *kernel, uint64_t map, int maxEntries,
+                                NSString *outPath) {
+    uint64_t h0 = 0;
+    if (!EPRead(kernel, map, &h0, 8)) return @"ERR M map header unreadable";
+    uint64_t entry = EPNormalizePointer(h0);
+    NSMutableString *s = [NSMutableString string];
+    int n = 0;
+    for (int i = 0; i < maxEntries && EPIsValidKernelVA(entry) && entry != map &&
+         (entry & 7) == 0; ++i) {
+        uint64_t raw[5] = {0};
+        if (!EPRead(kernel, entry, raw, 0x28)) break;
+        uint64_t nextRaw = raw[1], start = raw[2], end = raw[3];
+        uint64_t flagsWord = 0;
+        if (!EPRead(kernel, entry + 0x38, &flagsWord, 8)) break;
+        uint32_t flags = (uint32_t)flagsWord;
+        if (start >= end || end > 0x100000000000ULL) break;
+        [s appendFormat:@"%d 0x%llx 0x%llx entry=0x%llx p=%u mp=%u f=0x%x\n",
+            n, (unsigned long long)start, (unsigned long long)end,
+            (unsigned long long)entry, (flags & 0x70) >> 4,
+            (flags & 0xf00) >> 8, flags];
+        n++;
+        uint64_t next = EPNormalizePointer(nextRaw);
+        if (!EPIsValidKernelVA(next) || next == entry || next == map ||
+            (next & 7) != 0)
+            break;
+        entry = next;
+    }
+    [s writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding
+              error:nil];
+    return [NSString stringWithFormat:@"M entries=%d file=%@", n,
+        outPath.lastPathComponent];
+}
+
+NSString *TCReconRunBatch(TCKernel *kernel, NSString *cmdText, NSString *docsDir) {
+    if (!kernel.ready) return @"ERR kernel not ready\n";
+    NSMutableString *out = [NSMutableString string];
+    NSArray<NSString *> *lines = [cmdText componentsSeparatedByCharactersInSet:
+        [NSCharacterSet newlineCharacterSet]];
+    for (NSString *rawLine in lines) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!line.length || [line hasPrefix:@"#"]) continue;
+        NSArray<NSString *> *parts = [line componentsSeparatedByCharactersInSet:
+            [NSCharacterSet whitespaceCharacterSet]];
+        NSMutableArray<NSString *> *tok = [NSMutableArray array];
+        for (NSString *x in parts) if (x.length) [tok addObject:x];
+        if (!tok.count) continue;
+        NSString *op = tok[0].uppercaseString;
+        if ([op isEqualToString:@"PING"]) {
+            [out appendString:@"PONG\n"];
+        } else if ([op isEqualToString:@"PROCS"] && tok.count >= 2) {
+            NSString *name = tok[1].lastPathComponent;
+            NSString *path = [docsDir stringByAppendingPathComponent:name];
+            NSMutableString *s = [NSMutableString string];
+            NSArray *all = [TCProcess.shared allProcesses];
+            for (TCProcessInfo *pi in all) {
+                [s appendFormat:@"%d %@ 0x%llx\n", pi.pid, pi.name ?: @"?",
+                    (unsigned long long)pi.procAddress];
+            }
+            [s writeToFile:path atomically:YES encoding:NSUTF8StringEncoding
+                      error:nil];
+            [out appendFormat:@"PROCS n=%lu file=%@\n",
+                (unsigned long)all.count, name];
+        } else if ([op isEqualToString:@"R"] && tok.count >= 5) {
+            TCProcessInfo *pi = EPReconFindProcess(tok[1]);
+            uint64_t va = EPReconParseHex(tok[2]);
+            uint64_t size = EPReconParseHex(tok[3]);
+            NSString *name = tok[4].lastPathComponent;
+            NSString *path = [docsDir stringByAppendingPathComponent:name];
+            uint64_t map = 0, pmap = 0;
+            if (!pi || !EPReconProcMap(kernel, pi, &map, &pmap)) {
+                [out appendFormat:@"ERR R proc=%@ map unavailable\n", tok[1]];
+            } else {
+                [out appendFormat:@"%@\n", EPReconReadMem(kernel, pmap, va, size, path)];
+            }
+        } else if ([op isEqualToString:@"M"] && tok.count >= 3) {
+            TCProcessInfo *pi = EPReconFindProcess(tok[1]);
+            int maxEntries = (int)strtol(tok[2].UTF8String, NULL, 0);
+            if (maxEntries <= 0 || maxEntries > 20000) maxEntries = 2000;
+            NSString *name = tok[3].lastPathComponent;
+            NSString *path = [docsDir stringByAppendingPathComponent:name];
+            uint64_t map = 0, pmap = 0;
+            if (!pi || !EPReconProcMap(kernel, pi, &map, &pmap)) {
+                [out appendFormat:@"ERR M proc=%@ map unavailable\n", tok[1]];
+            } else {
+                [out appendFormat:@"%@\n", EPReconMapList(kernel, map, maxEntries, path)];
+            }
+        } else if ([op isEqualToString:@"W"] && tok.count >= 4) {
+            TCProcessInfo *pi = EPReconFindProcess(tok[1]);
+            uint64_t va = EPReconParseHex(tok[2]);
+            NSString *hex = tok[3];
+            if ([hex hasPrefix:@"0x"] || [hex hasPrefix:@"0X"])
+                hex = [hex substringFromIndex:2];
+            NSMutableData *bytes = [NSMutableData data];
+            BOOL okHex = hex.length > 0 && (hex.length % 2) == 0 &&
+                hex.length <= 8192;
+            for (NSUInteger i = 0; okHex && i + 1 < hex.length; i += 2) {
+                NSString *pair = [hex substringWithRange:NSMakeRange(i, 2)];
+                unsigned int v = 0;
+                if (![[NSScanner scannerWithString:pair] scanHexInt:&v]) {
+                    okHex = NO;
+                    break;
+                }
+                uint8_t b = (uint8_t)v;
+                [bytes appendBytes:&b length:1];
+            }
+            uint64_t map = 0, pmap = 0;
+            if (!okHex) {
+                [out appendString:@"ERR W bad hex\n"];
+            } else if (!pi || !EPReconProcMap(kernel, pi, &map, &pmap)) {
+                [out appendFormat:@"ERR W proc=%@ map unavailable\n", tok[1]];
+            } else {
+                [out appendFormat:@"%@\n", EPReconWriteMem(kernel, pmap, va,
+                    bytes.bytes, bytes.length)];
+            }
+        } else if ([op isEqualToString:@"WF"] && tok.count >= 4) {
+            TCProcessInfo *pi = EPReconFindProcess(tok[1]);
+            uint64_t va = EPReconParseHex(tok[2]);
+            float f = strtof(tok[3].UTF8String, NULL);
+            uint32_t bits = 0;
+            memcpy(&bits, &f, 4);
+            uint8_t b[4] = {0};
+            memcpy(b, &bits, 4);
+            uint64_t map = 0, pmap = 0;
+            if (!pi || !EPReconProcMap(kernel, pi, &map, &pmap)) {
+                [out appendFormat:@"ERR WF proc=%@ map unavailable\n", tok[1]];
+            } else {
+                [out appendFormat:@"WF val=%@ bits=0x%08x %@\n",
+                    tok[3], bits, EPReconWriteMem(kernel, pmap, va, b, 4)];
+            }
+        } else {
+            [out appendFormat:@"ERR unknown/malformed: %@\n", line];
+        }
+    }
+    return out;
+}
+
 /* Cross-task executable remap test: remap TweakCoreHook.dylib's __TEXT
  * segment from Hvrizxn into SpringBoard via mach_vm_remap (no file_check_mmap
  * / F_CHECK_LV hook in this path). Requires a task port for Hvrizxn obtained

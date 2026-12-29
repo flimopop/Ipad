@@ -43,6 +43,11 @@ FOUNDATION_EXPORT BOOL EPReadProcTXMAllows(TCKernel *kernel,
 FOUNDATION_EXPORT BOOL EPKernelLeafInfoPublic(TCKernel *kernel, uint64_t kva,
                                                uint64_t *pteOut);
 
+/* Run a batch of file-driven recon commands (PING/PROCS/R/M/W/WF) for the
+ * watcher agent and return text output. docsDir is the app's Documents dir. */
+FOUNDATION_EXPORT NSString *TCReconRunBatch(TCKernel *kernel, NSString *cmdText,
+                                            NSString *docsDir);
+
 /* Temporary SpringBoard p_proc_ro forgery (syscall_filter_mask=NULL) used to
  * let SpringBoard call ptrace without the protobox syscall allowlist. */
 FOUNDATION_EXPORT BOOL EPIsSpringBoardProcROForged(void);

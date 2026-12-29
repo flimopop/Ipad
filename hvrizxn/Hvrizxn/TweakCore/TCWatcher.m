@@ -188,6 +188,51 @@ static NSString *TCWatcherReadResponse(int fd, NSError **error) {
     return nil;
 }
 
+static void *TCReconAgentThread(void *arg) {
+    (void)arg;
+    TCKernel *kernel = TCKernel.shared;
+    NSString *docs = [NSHomeDirectory()
+        stringByAppendingPathComponent:@"Documents"];
+    NSString *cmdPath = [docs stringByAppendingPathComponent:@"recon_cmd.txt"];
+    NSString *outPath = [docs stringByAppendingPathComponent:@"recon_out.txt"];
+    NSString *busyPath = [docs stringByAppendingPathComponent:@"recon_busy.txt"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (;;) {
+        usleep(400000);
+        if (!kernel.ready) continue;
+        if (![fm fileExistsAtPath:cmdPath]) continue;
+        NSString *cmd = [NSString stringWithContentsOfFile:cmdPath
+                                                  encoding:NSUTF8StringEncoding
+                                                     error:nil];
+        if (!cmd) continue;
+        [fm removeItemAtPath:cmdPath error:nil];
+        [@"running" writeToFile:busyPath atomically:YES
+                       encoding:NSUTF8StringEncoding error:nil];
+        NSString *out = TCReconRunBatch(kernel, cmd, docs);
+        [out writeToFile:outPath atomically:YES
+                encoding:NSUTF8StringEncoding error:nil];
+        [fm removeItemAtPath:busyPath error:nil];
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"RECON batch done bytes=%lu", (unsigned long)out.length]);
+    }
+    return NULL;
+}
+
+static void TCStartReconAgent(void) {
+    static _Atomic BOOL started = NO;
+    if (atomic_exchange(&started, YES)) return;
+    pthread_t th;
+    int pr = pthread_create(&th, NULL, TCReconAgentThread, NULL);
+    if (pr == 0) {
+        pthread_detach(th);
+        TCTweakCoreWatcherLog(@"RECON agent started");
+    } else {
+        atomic_store(&started, NO);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"RECON agent pthread_create=%d", pr]);
+    }
+}
+
 static NSString *TCWatcherDispatchCommand(NSString *command) {
     NSString *trimmed = [command stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -213,6 +258,7 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"TCSBX grant result=%d", sbxOK]);
         }
+        TCStartReconAgent();
         BOOL selfProbeOK = NO;
         {
             NSString *selfProbeSummary = nil;
