@@ -199,7 +199,24 @@ static void *TCReconAgentThread(void *arg) {
     NSFileManager *fm = NSFileManager.defaultManager;
     for (;;) {
         usleep(400000);
-        if (!kernel.ready) continue;
+        if (!kernel.ready) {
+            if (![fm fileExistsAtPath:cmdPath]) continue;
+            NSError *startErr = nil;
+            TCTweakCoreWatcherLog(@"RECON auto-start KRW");
+            kernel.logger = ^(NSString *line) { TCTweakCoreWatcherLog(line); };
+            BOOL started = [kernel start:&startErr];
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"RECON auto-start ok=%d err=%@", started,
+                startErr.localizedDescription ?: @"none"]);
+            if (!started) {
+                usleep(3000000);
+                continue;
+            }
+            BOOL sbxOK = TCSandboxGrantWideReadWrite(kernel);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"RECON auto-start TCSBX=%d", sbxOK]);
+            continue;
+        }
         if (![fm fileExistsAtPath:cmdPath]) continue;
         NSString *cmd = [NSString stringWithContentsOfFile:cmdPath
                                                   encoding:NSUTF8StringEncoding

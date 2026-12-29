@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct HvrizxnApp: App {
@@ -40,6 +41,9 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.35), value: model.phase == .exploit)
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 // Tear down the socket carrier before iOS suspends/terminates
