@@ -1,0 +1,20 @@
+name: probe-runner
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: macos-26
+    steps:
+      - name: Probe Xcode and SDKs
+        run: |
+          sw_vers
+          echo "--- xcodes installed ---"
+          ls -1 /Applications | grep -i xcode || true
+          echo "--- active xcodebuild ---"
+          xcodebuild -version || true
+          echo "--- iphoneos sdk ---"
+          xcrun --sdk iphoneos --show-sdk-version || true
+          echo "--- available sdks ---"
+          xcodebuild -showsdks 2>/dev/null | head -40 || true
