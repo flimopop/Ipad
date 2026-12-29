@@ -3669,6 +3669,56 @@ NSString *TCReconRunBatch(TCKernel *kernel, NSString *cmdText, NSString *docsDir
                 [out appendFormat:@"WF val=%@ bits=0x%08x %@\n",
                     tok[3], bits, EPReconWriteMem(kernel, pmap, va, b, 4)];
             }
+        } else if ([op isEqualToString:@"FR"] && tok.count >= 5) {
+            NSString *path = tok[1];
+            uint64_t foff = EPReconParseHex(tok[2]);
+            uint64_t fsize = EPReconParseHex(tok[3]);
+            NSString *name = tok[4].lastPathComponent;
+            NSString *outPath = [docsDir stringByAppendingPathComponent:name];
+            if (fsize == 0 || fsize > (96ULL << 20)) {
+                [out appendString:@"ERR FR size out of range\n"];
+            } else {
+                NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+                if (!fh) {
+                    [out appendFormat:@"ERR FR open failed path=%@\n", path];
+                } else {
+                    @try {
+                        [fh seekToFileOffset:(unsigned long long)foff];
+                        NSData *d = [fh readDataOfLength:(NSUInteger)fsize];
+                        BOOL w = d && [d writeToFile:outPath atomically:YES];
+                        [out appendFormat:
+                            @"FR path=%@ off=0x%llx size=0x%llx got=0x%lx write=%d file=%@\n",
+                            path, (unsigned long long)foff,
+                            (unsigned long long)fsize,
+                            (unsigned long)(d.length), w, name];
+                    } @catch (NSException *ex) {
+                        [out appendFormat:@"ERR FR exception %@\n",
+                            ex.reason ?: @"unknown"];
+                    }
+                    [fh closeFile];
+                }
+            }
+        } else if ([op isEqualToString:@"FLS"] && tok.count >= 3) {
+            NSString *path = tok[1];
+            NSString *name = tok[2].lastPathComponent;
+            NSString *outPath = [docsDir stringByAppendingPathComponent:name];
+            NSError *le = nil;
+            NSArray<NSString *> *ents = [[NSFileManager defaultManager]
+                contentsOfDirectoryAtPath:path error:&le];
+            NSMutableString *s = [NSMutableString string];
+            for (NSString *e in ents) {
+                NSString *full = [path stringByAppendingPathComponent:e];
+                NSDictionary *attr = [[NSFileManager defaultManager]
+                    attributesOfItemAtPath:full error:nil];
+                unsigned long long sz =
+                    [attr[NSFileSize] unsignedLongLongValue];
+                [s appendFormat:@"%@ %llu\n", e, sz];
+            }
+            [s writeToFile:outPath atomically:YES
+                   encoding:NSUTF8StringEncoding error:nil];
+            [out appendFormat:@"FLS n=%lu file=%@ err=%@\n",
+                (unsigned long)ents.count, name,
+                le.localizedDescription ?: @"none"];
         } else {
             [out appendFormat:@"ERR unknown/malformed: %@\n", line];
         }
