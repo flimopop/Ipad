@@ -3106,9 +3106,38 @@ static void EPProcMemProbe(TCKernel *kernel, uint64_t proc, const char *label) {
     uint64_t h0 = 0, h1 = 0;
     (void)EPRead(kernel, map + 0x00, &h0, 8);
     (void)EPRead(kernel, map + 0x08, &h1, 8);
+    /* Probe a few fixed user VAs first (shared cache + typical main binary
+     * bases); independent of the vm_map walk cost. */
+    {
+        uint64_t fixedVAs[6] = {0x100000000ULL, 0x102000000ULL,
+            0x104000000ULL, 0x180000000ULL, 0x1a0000000ULL,
+            0x1c0000000ULL};
+        for (int k = 0; k < 6; ++k) {
+            uint64_t va = fixedVAs[k];
+            uint64_t pa = 0, leaf = 0;
+            if (EPUserVAToPA(kernel, pmap, va, &pa, &leaf)) {
+                uint64_t alias = EPPhysToVA(kernel, pa & ~0x3fffULL);
+                uint8_t buf[16] = {0};
+                BOOL ok = alias &&
+                    EPRead(kernel, alias + (va & 0x3fffULL), buf, 16);
+                uint32_t w0 = 0, w1 = 0;
+                memcpy(&w0, buf, 4);
+                memcpy(&w1, buf + 4, 4);
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPMEM %s fva=0x%llx pa=0x%llx read=%d w0=0x%08x "
+                    @"w1=0x%08x",
+                    label, (unsigned long long)va, (unsigned long long)pa,
+                    ok, w0, w1]);
+            } else {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPMEM %s fva=0x%llx unmapped", label,
+                    (unsigned long long)va]);
+            }
+        }
+    }
     uint64_t entry = EPNormalizePointer(h0);
     int shown = 0, execChecked = 0, rwChecked = 0, scanned = 0;
-    for (int i = 0; i < 20000 && EPIsValidKernelVA(entry) && entry != map &&
+    for (int i = 0; i < 300 && EPIsValidKernelVA(entry) && entry != map &&
          (entry & 7) == 0; ++i) {
         uint8_t raw[0x40] = {0};
         if (!EPRead(kernel, entry, raw, 0x40)) break;
@@ -3180,7 +3209,7 @@ static void EPProcMemProbe(TCKernel *kernel, uint64_t proc, const char *label) {
             (next & 7) != 0)
             break;
         entry = next;
-        if (execChecked >= 5 && rwChecked >= 3 && scanned > 200) break;
+        if (execChecked >= 3 && rwChecked >= 2) break;
     }
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"EPMEM %s done scanned=%d execChecked=%d rwChecked=%d",
