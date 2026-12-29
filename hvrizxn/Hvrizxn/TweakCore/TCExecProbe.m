@@ -4235,22 +4235,38 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
                 fmOpenOK, (unsigned long long)fmFd,
                 fmErr.localizedDescription ?: @"none"]);
             if (fmOpenOK && (int)fmFd >= 0) {
-                uint64_t fmMapArgs[8] = {0, 0x8000, 5 /* R|X */,
+                /* Step 1: map read-only (AMFI LV rejects R|X mmap outright). */
+                uint64_t fmMapArgs[8] = {0, 0x8000, 1 /* R */,
                     2 /* MAP_PRIVATE */, (uint64_t)(uint32_t)fmFd, 0, 0, 0};
                 uint64_t fmAddr = 0;
                 EPMsgbuf mbMap = EPMsgbufSnapshot(kernel);
                 BOOL fmMapOK = krw_duo_general_call_name("mmap", fmMapArgs,
                                                          &fmAddr, &fmErr);
-                EPLogMsgbufDelta(kernel, mbMap, @"FILEMAP_MMAP");
+                EPLogMsgbufDelta(kernel, mbMap, @"FILEMAP_MMAP_R");
                 uint8_t fmHdr[4] = {0};
                 (void)krw_duo_general_read(fmAddr, fmHdr, 4, &fmErr);
                 TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"FILEMAP mmap callOK=%d addr=0x%llx magic=0x%08x err=%@",
+                    @"FILEMAP mmapR callOK=%d addr=0x%llx magic=0x%08x err=%@",
                     fmMapOK, (unsigned long long)fmAddr,
                     (unsigned)(fmHdr[0] | (fmHdr[1] << 8) |
                                (fmHdr[2] << 16) | (fmHdr[3] << 24)),
                     fmErr.localizedDescription ?: @"none"]);
                 if (fmMapOK && fmAddr && fmAddr <= 0x00007fffffffffffULL) {
+                    /* Step 2: add EXEC via mprotect; this hits AMFI mprotect
+                     * hook and vm_map_entry_cs_associate -> TXM signature. */
+                    uint64_t fmProtArgs[8] = {fmAddr, 0x8000,
+                        5 /* R|X */, 0, 0, 0, 0, 0};
+                    uint64_t fmProtRet = ~0ULL;
+                    NSError *fmProtErr = nil;
+                    EPMsgbuf mbProt = EPMsgbufSnapshot(kernel);
+                    BOOL fmProtOK = krw_duo_general_call_name("mprotect",
+                        fmProtArgs, &fmProtRet, &fmProtErr);
+                    EPLogMsgbufDelta(kernel, mbProt, @"FILEMAP_MPROTECT_RX");
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"FILEMAP mprotectRX callOK=%d ret=0x%x err=%@",
+                        fmProtOK, (uint32_t)fmProtRet,
+                        fmProtErr.localizedDescription ?: @"none"]);
+                    (void)fmProtErr;
                     uint64_t fmMarker = fmAddr + funcOff;
                     uint64_t fmRet = 0;
                     EPMsgbuf mbCall = EPMsgbufSnapshot(kernel);
