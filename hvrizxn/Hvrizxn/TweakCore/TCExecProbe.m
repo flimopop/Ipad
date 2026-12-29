@@ -2348,27 +2348,32 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
         if (error) *error = EPError(43, @"TweakCoreHook __TEXT missing");
         return NO;
     }
-    uint64_t mhAddr = (uint64_t)(uintptr_t)mh;
+    /* arm64e C function pointers may carry top-byte PAC bits; strip to the
+     * canonical 48-bit user VA before range math and remap. */
+    uint64_t mhAddr = ((uint64_t)(uintptr_t)dli.dli_fbase) &
+        0x0000ffffffffffffULL;
     uint64_t segSrc = mhAddr; /* dylib __TEXT base = slide + vmaddr */
     uint64_t alignedSrc = segSrc & ~0x3fffULL;
     uint64_t lead = segSrc - alignedSrc;
     uint64_t mapSize = (textSeg.vmsize + lead + 0x3fffULL) & ~0x3fffULL;
-    uint64_t funcSrc = (uint64_t)(uintptr_t)sym;
-    if (funcSrc < alignedSrc || funcSrc - alignedSrc >= mapSize) {
-        TCTweakCoreWatcherLog(@"EPREMAP symbol outside __TEXT range");
-        if (error) *error = EPError(44, @"marker outside __TEXT range");
-        return NO;
-    }
-    uint64_t funcOff = funcSrc - alignedSrc;
+    uint64_t rawSym = (uint64_t)(uintptr_t)sym;
+    uint64_t funcSrc = rawSym & 0x0000ffffffffffffULL;
+    uint64_t funcOff = funcSrc >= alignedSrc ? funcSrc - alignedSrc : 0;
     TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"EPREMAP local mh=0x%llx vmaddr=0x%llx vmsize=0x%llx src=0x%llx size=0x%llx func=0x%llx off=0x%llx",
+        @"EPREMAP local mh=0x%llx vmaddr=0x%llx vmsize=0x%llx src=0x%llx size=0x%llx rawSym=0x%llx func=0x%llx off=0x%llx",
         (unsigned long long)mhAddr,
         (unsigned long long)textSeg.vmaddr,
         (unsigned long long)textSeg.vmsize,
         (unsigned long long)alignedSrc,
         (unsigned long long)mapSize,
+        (unsigned long long)rawSym,
         (unsigned long long)funcSrc,
         (unsigned long long)funcOff]);
+    if (funcSrc < alignedSrc || funcSrc - alignedSrc >= mapSize) {
+        TCTweakCoreWatcherLog(@"EPREMAP symbol outside __TEXT range");
+        if (error) *error = EPError(44, @"marker outside __TEXT range");
+        return NO;
+    }
 
     NSError *e = nil;
     uint64_t selfSymAddr = (uint64_t)(uintptr_t)
