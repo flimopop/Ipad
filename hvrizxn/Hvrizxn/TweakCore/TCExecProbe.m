@@ -3087,6 +3087,131 @@ static void *EPSBLockHelper(void *arg) {
     return NULL;
 }
 
+/* Cross-process user-memory read probe: walk the target task's vm_map and
+ * translate executable/writable entries through its pmap + physmap alias.
+ * Safe: only kernel reads of validated KVA and physmap aliases. */
+static void EPProcMemProbe(TCKernel *kernel, uint64_t proc, const char *label) {
+    if (!kernel.ready || !proc) return;
+    BOOL fromRO = NO;
+    uint64_t task = EPTaskForProc(kernel, proc, &fromRO);
+    uint64_t map = task ? EPMapForTask(kernel, task) : 0;
+    uint64_t pmapRaw = 0, pmap = 0;
+    if (map) (void)EPRead(kernel, map + 0x58, &pmapRaw, 8);
+    pmap = EPNormalizePointer(pmapRaw);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPMEM %s proc=0x%llx task=0x%llx map=0x%llx pmap=0x%llx",
+        label, (unsigned long long)proc, (unsigned long long)task,
+        (unsigned long long)map, (unsigned long long)pmap]);
+    if (!EPIsValidKernelVA(map) || !EPIsValidKernelVA(pmap)) return;
+    uint64_t h0 = 0, h1 = 0;
+    (void)EPRead(kernel, map + 0x00, &h0, 8);
+    (void)EPRead(kernel, map + 0x08, &h1, 8);
+    uint64_t entry = EPNormalizePointer(h0);
+    int shown = 0, execChecked = 0, rwChecked = 0, scanned = 0;
+    for (int i = 0; i < 20000 && EPIsValidKernelVA(entry) && entry != map &&
+         (entry & 7) == 0; ++i) {
+        uint8_t raw[0x40] = {0};
+        if (!EPRead(kernel, entry, raw, 0x40)) break;
+        uint64_t nextRaw = 0, start = 0, end = 0;
+        uint32_t flags = 0;
+        memcpy(&nextRaw, raw + 0x08, 8);
+        memcpy(&start, raw + 0x10, 8);
+        memcpy(&end, raw + 0x18, 8);
+        memcpy(&flags, raw + 0x38, 4);
+        if (start >= end || end > 0x100000000000ULL) break;
+        scanned++;
+        uint32_t prot = (flags & 0x70) >> 4;
+        uint32_t maxprot = (flags & 0xf00) >> 8;
+        if (shown < 10) {
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPMEM %s entry=0x%llx start=0x%llx end=0x%llx prot=%u "
+                @"max=%u flags=0x%x",
+                label, (unsigned long long)entry, (unsigned long long)start,
+                (unsigned long long)end, prot, maxprot, flags]);
+            shown++;
+        }
+        if ((prot & 4) && execChecked < 5) {
+            uint64_t pageVA = start & ~0x3fffULL;
+            uint64_t pa = 0, leaf = 0;
+            if (EPUserVAToPA(kernel, pmap, pageVA, &pa, &leaf)) {
+                uint64_t alias = EPPhysToVA(kernel, pa & ~0x3fffULL);
+                uint8_t buf[16] = {0};
+                BOOL ok = alias &&
+                    EPRead(kernel, alias + (start & 0x3fffULL), buf, 16);
+                uint32_t w0 = 0, w1 = 0;
+                memcpy(&w0, buf, 4);
+                memcpy(&w1, buf + 4, 4);
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPMEM %s exec va=0x%llx pa=0x%llx leaf=0x%llx "
+                    @"alias=0x%llx read=%d w0=0x%08x w1=0x%08x",
+                    label, (unsigned long long)start, (unsigned long long)pa,
+                    (unsigned long long)leaf, (unsigned long long)alias,
+                    ok, w0, w1]);
+            } else {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPMEM %s exec va=0x%llx walk failed",
+                    label, (unsigned long long)start]);
+            }
+            execChecked++;
+        }
+        if ((prot & 2) && rwChecked < 3) {
+            uint64_t pageVA = start & ~0x3fffULL;
+            uint64_t pa = 0, leaf = 0;
+            if (EPUserVAToPA(kernel, pmap, pageVA, &pa, &leaf)) {
+                uint64_t alias = EPPhysToVA(kernel, pa & ~0x3fffULL);
+                uint64_t apte = 0;
+                BOOL aok = alias && EPKernelLeafInfo(kernel, alias, &apte);
+                BOOL aw = aok && (((apte >> 7) & 1) == 0);
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPMEM %s rw va=0x%llx pa=0x%llx leaf=0x%llx "
+                    @"alias=0x%llx apte=0x%llx aliasOK=%d aliasWritable=%d",
+                    label, (unsigned long long)start, (unsigned long long)pa,
+                    (unsigned long long)leaf, (unsigned long long)alias,
+                    (unsigned long long)apte, aok, aw);
+            } else {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPMEM %s rw va=0x%llx walk failed",
+                    label, (unsigned long long)start]);
+            }
+            rwChecked++;
+        }
+        uint64_t next = EPNormalizePointer(nextRaw);
+        if (!EPIsValidKernelVA(next) || next == entry || next == map ||
+            (next & 7) != 0)
+            break;
+        entry = next;
+        if (execChecked >= 5 && rwChecked >= 3 && scanned > 200) break;
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPMEM %s done scanned=%d execChecked=%d rwChecked=%d",
+        label, scanned, execChecked, rwChecked]);
+}
+
+static void EPFortniteProbe(TCKernel *kernel) {
+    NSArray *all = [TCProcess.shared allProcesses];
+    TCProcessInfo *sb = nil;
+    TCProcessInfo *fort = nil;
+    NSMutableString *hits = [NSMutableString string];
+    for (TCProcessInfo *pi in all) {
+        NSString *n = pi.name ?: @"";
+        NSString *ln = n.lowercaseString;
+        if ([n isEqualToString:@"SpringBoard"]) sb = pi;
+        if ([ln containsString:@"fortnite"] || [ln containsString:@"epic"]) {
+            if (!fort) fort = pi;
+            if (hits.length < 200)
+                [hits appendFormat:@"%@(%d) ", n, pi.pid];
+        }
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPFORT scan procs=%lu hits=[%@] fort=%@(%d) sb=%d",
+        (unsigned long)all.count, hits, fort.name ?: @"-",
+        fort ? fort.pid : -1, sb != nil]);
+    if (fort && fort.procAddress)
+        EPProcMemProbe(kernel, fort.procAddress, "Fortnite");
+    if (sb && sb.procAddress)
+        EPProcMemProbe(kernel, sb.procAddress, "SpringBoard");
+}
+
 /* Cross-task executable remap test: remap TweakCoreHook.dylib's __TEXT
  * segment from Hvrizxn into SpringBoard via mach_vm_remap (no file_check_mmap
  * / F_CHECK_LV hook in this path). Requires a task port for Hvrizxn obtained
@@ -3459,15 +3584,9 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
         (!protectCalled || protectRet == 0);
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"EPREMAP skip remap marker (mappedExec=%d csm=%u prot=0x%x); "
-        @"probing TXM allowsInvalidCode for SpringBoard",
+        @"epilogue: read-only TXM state + cross-process EPMEM probe",
         mappedExec, (postFlags & EPFlagCSMAssociated) ? 1 : 0, prot]);
-    uint64_t markerRet = 0;
-    BOOL markerOK = NO;
     {
-        /* Reproduce cs_allow_invalid's TXM effect for SpringBoard's address
-         * space: pmap->txm_addr_space (+0x88) -> TXMAddressSpace_t, whose
-         * allowsInvalidCode bit is bit0 of the word at +0x30 (txm.c
-         * txm_address_space_debugged). */
         uint64_t pmapRaw = 0, pmap = 0, txmRaw = 0, txm = 0, allows = 0;
         (void)EPRead(kernel, map + 0x58, &pmapRaw, 8);
         pmap = EPNormalizePointer(pmapRaw);
@@ -3477,128 +3596,15 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
         BOOL txmRead = EPIsValidKernelVA(txm) &&
             EPRead(kernel, txm + 0x30, &allows, 8);
         TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"EPXTM map=0x%llx pmap=0x%llx txm=0x%llx read=%d "
+            @"EPXTM read-only map=0x%llx pmap=0x%llx txm=0x%llx read=%d "
             @"allows=0x%llx bit0=%llu",
             (unsigned long long)map, (unsigned long long)pmap,
             (unsigned long long)txm, txmRead,
             (unsigned long long)allows, (unsigned long long)(allows & 1)]);
-        if (txmRead && (allows & 1) == 0) {
-            uint64_t leaf = 0;
-            BOOL leafOK = EPKernelLeafInfo(kernel, txm + 0x30, &leaf);
-            BOOL directWritable = leafOK && (((leaf >> 7) & 1) == 0);
-            uint64_t leafPA = leafOK ?
-                ((leaf & EP_PTE_PAGE_MASK) | ((txm + 0x30) & 0x3fffULL)) : 0;
-            uint64_t alias = leafPA ? EPPhysToVA(kernel, leafPA) : 0;
-            uint64_t aliasLeaf = 0;
-            BOOL aliasOK = alias &&
-                EPKernelLeafInfo(kernel, alias, &aliasLeaf);
-            BOOL aliasWritable = aliasOK && (((aliasLeaf >> 7) & 1) == 0);
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"EPXTM leafOK=%d leaf=0x%llx directWritable=%d leafPA=0x%llx "
-                @"alias=0x%llx aliasOK=%d aliasLeaf=0x%llx aliasWritable=%d",
-                leafOK, (unsigned long long)leaf, directWritable,
-                (unsigned long long)leafPA, (unsigned long long)alias,
-                aliasOK, (unsigned long long)aliasLeaf, aliasWritable]);
-            uint64_t newAllows = allows | 1ULL;
-            if (directWritable) {
-                BOOL w = [kernel kmax64:txm + 0x30 value:newAllows];
-                uint64_t back = 0;
-                (void)EPRead(kernel, txm + 0x30, &back, 8);
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"EPXTM write direct ok=%d back=0x%llx bit0=%llu",
-                    w, (unsigned long long)back,
-                    (unsigned long long)(back & 1)]);
-                if (back & 1) allows = back;
-            } else if (aliasWritable) {
-                BOOL w = [kernel kmax64:alias value:newAllows];
-                uint64_t back = 0;
-                (void)EPRead(kernel, txm + 0x30, &back, 8);
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"EPXTM write alias ok=%d back=0x%llx bit0=%llu",
-                    w, (unsigned long long)back,
-                    (unsigned long long)(back & 1)]);
-                if (back & 1) allows = back;
-            } else {
-                TCTweakCoreWatcherLog(@"EPXTM page not writable in checked mappings; skip write");
-            }
-        }
-        if ((allows & 1) == 0) {
-            TCTweakCoreWatcherLog(@"EPANON skipped: TXM allowsInvalidCode=0");
-        } else {
-            NSError *ae = nil;
-            uint64_t mmapArgs[8] = {0, 0x4000, 3 /* RW */,
-                0x1002 /* PRIVATE|ANON */, (uint64_t)-1, 0, 0, 0};
-            uint64_t mapAddr = 0;
-            BOOL mapOK = krw_duo_general_call_name("mmap", mmapArgs, &mapAddr,
-                                                   &ae);
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"EPANON mmap ok=%d addr=0x%llx err=%@", mapOK,
-                (unsigned long long)mapAddr,
-                ae.localizedDescription ?: @"none"]);
-            if (mapOK && mapAddr && mapAddr <= 0x00007fffffffffffULL) {
-                EPMsgbuf mbW = EPMsgbufSnapshot(kernel);
-                BOOL wrote = krw_duo_general_write(mapAddr, kEPPayload,
-                                                   sizeof(kEPPayload), &ae);
-                EPLogMsgbufDelta(kernel, mbW, @"EPANON_WRITE");
-                uint8_t rd[8] = {0};
-                NSError *re = nil;
-                BOOL rdOK = krw_duo_general_read(mapAddr, rd, 8, &re);
-                uint64_t rdb = 0;
-                memcpy(&rdb, rd, 8);
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"EPANON wrote=%d readOK=%d back=0x%016llx err=%@",
-                    wrote, rdOK, (unsigned long long)rdb,
-                    ae.localizedDescription ?: @"none"]);
-                if (wrote) {
-                    uint64_t protArgs[8] = {(uint64_t)sbTaskPort, mapAddr,
-                        0x4000, 0, VM_PROT_READ | VM_PROT_EXECUTE,
-                        0, 0, 0};
-                    uint64_t pRet = ~0ULL;
-                    NSError *pe = nil;
-                    EPMsgbuf mbP = EPMsgbufSnapshot(kernel);
-                    BOOL pOK = krw_duo_general_call_name("mach_vm_protect",
-                        protArgs, &pRet, &pe);
-                    EPLogMsgbufDelta(kernel, mbP, @"EPANON_PROT");
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"EPANON protect ok=%d ret=0x%x err=%@",
-                        pOK, (uint32_t)pRet,
-                        pe.localizedDescription ?: @"none"]);
-                    uint64_t aentry = 0;
-                    uint32_t aflags = 0, ascan = 0;
-                    BOOL afound = EPFindEntry(kernel, map, mapAddr, &aentry,
-                                              &aflags, &ascan);
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"EPANON entry found=%d entry=0x%llx scanned=%u %@",
-                        afound, (unsigned long long)aentry, ascan,
-                        EPDescribeFlags(aflags)]);
-                    uint32_t aprot =
-                        (aflags & EPFlagProtMask) >> EPFlagProtShift;
-                    BOOL execReady = pOK && (uint32_t)pRet == 0 && afound &&
-                        (aflags & EPFlagXNUUserDebug) &&
-                        (aprot & VM_PROT_EXECUTE);
-                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                        @"EPANON execReady=%d", execReady]);
-                    if (execReady) {
-                        uint64_t ares = 0;
-                        NSError *ce = nil;
-                        BOOL cOK = krw_duo_general_call_address(mapAddr, NULL,
-                                                                &ares, &ce);
-                        TCTweakCoreWatcherLog([NSString stringWithFormat:
-                            @"EPANON call ok=%d result=0x%llx err=%@",
-                            cOK, (unsigned long long)ares,
-                            ce.localizedDescription ?: @"none"]);
-                        if (cOK && (uint32_t)ares == 0x1337u) {
-                            markerOK = YES;
-                            markerRet = ares;
-                            entry = aentry;
-                            flags = aflags;
-                            targetAddr = mapAddr;
-                        }
-                    }
-                }
-            }
-        }
     }
+    EPFortniteProbe(kernel);
+    uint64_t markerRet = 0;
+    BOOL markerOK = NO;
     {
         uint64_t freeArgs[8] = {scratch, 0, 0, 0, 0, 0, 0, 0};
         uint64_t fr = 0;
