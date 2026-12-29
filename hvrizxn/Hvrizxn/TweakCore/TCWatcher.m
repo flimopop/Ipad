@@ -5,6 +5,7 @@
 #import "TCInjector.h"
 #import "TCDeb.h"
 #import "TCExecProbe.h"
+#import "TCSandbox.h"
 #import <arpa/inet.h>
 #import <netinet/in.h>
 #import <sys/socket.h>
@@ -207,6 +208,11 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         NSError *error = nil;
         if (![k start:&error]) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"exploit failed"];
+        {
+            BOOL sbxOK = TCSandboxGrantWideReadWrite(k);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TCSBX grant result=%d", sbxOK]);
+        }
         BOOL selfProbeOK = NO;
         {
             NSString *selfProbeSummary = nil;

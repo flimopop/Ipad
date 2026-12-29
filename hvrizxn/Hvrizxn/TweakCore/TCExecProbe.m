@@ -15,6 +15,7 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
+#import <mach/message.h>
 #import <poll.h>
 #import <signal.h>
 #import <spawn.h>
@@ -1687,6 +1688,7 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
         EPDumpCredLabel(kernel, sbInfo.procAddress, "SpringBoard",
                         amfiSlot, sbSlot);
     }
+    EPScanTrapMaskCandidates(kernel);
     void *page = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANON, -1, 0);
     if (page == MAP_FAILED) {
@@ -2291,12 +2293,11 @@ static void EPRemoteTrySandboxInit(uint64_t va) {
 
 /* SpringBoard's per-task mach trap filter mask lives at proc_ro+0x50
  * (task_ro_data.task_filters.mach_trap_filter_mask). bsd_arm64.c calls the
- * Sandbox mach-trap callback only when bit `call_number` is clear, so setting
- * bit 45 makes SpringBoard's task_for_pid skip the Protobox syscall-mach
- * policy. The mask buffer sits in the read-only zalloc submap: its direct
- * kernel mapping is RO, but XNU writes RO zones through the physical-aperture
- * alias (phystokv(pa)); we verify that alias PTE is writable before using it. */
-static BOOL EPPatchSpringBoardMachTrap45(TCKernel *kernel) {
+ * Sandbox mach-trap callback only when bit `call_number` is clear. The mask
+ * buffer is in the SPTM-protected read-only zone: a write through the
+ * physical-aperture alias raised a permission fault and panic, so this is now
+ * read-only diagnostics. */
+static BOOL EPLogSpringBoardTrapMask(TCKernel *kernel) {
     TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
     if (!sb || !sb.procAddress) {
         TCTweakCoreWatcherLog(@"EPTRAP SpringBoard proc missing");
@@ -2314,59 +2315,330 @@ static BOOL EPPatchSpringBoardMachTrap45(TCKernel *kernel) {
         return NO;
     }
     uint64_t mask = EPNormalizePointer(rawMask);
-    TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"EPTRAP sb=%d proc=0x%llx ro=0x%llx trapMaskRaw=0x%llx norm=0x%llx",
-        sb.pid, (unsigned long long)sb.procAddress,
-        (unsigned long long)procRO, (unsigned long long)rawMask,
-        (unsigned long long)mask]);
-    if (!EPIsKernelPointer(mask)) return NO;
     uint8_t bytes[16] = {0};
-    BOOL bytesOK = EPRead(kernel, mask, bytes, sizeof(bytes));
+    BOOL bytesOK = EPIsKernelPointer(mask) &&
+        EPRead(kernel, mask, bytes, sizeof(bytes));
     uint64_t q0 = 0, q1 = 0;
     memcpy(&q0, bytes, 8);
     memcpy(&q1, bytes + 8, 8);
     TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"EPTRAP mask bytesOK=%d q0=0x%016llx q1=0x%016llx bit44=%u bit45=%u bit46=%u",
-        bytesOK, (unsigned long long)q0, (unsigned long long)q1,
-        (unsigned)((bytes[5] >> 4) & 1),
+        @"EPTRAP sb=%d proc=0x%llx ro=0x%llx trapMaskRaw=0x%llx norm=0x%llx "
+        @"bytesOK=%d q0=0x%016llx q1=0x%016llx bit44=%u bit45=%u bit46=%u "
+        @"write=disabled-sptm-ro",
+        sb.pid, (unsigned long long)sb.procAddress,
+        (unsigned long long)procRO, (unsigned long long)rawMask,
+        (unsigned long long)mask, bytesOK, (unsigned long long)q0,
+        (unsigned long long)q1, (unsigned)((bytes[5] >> 4) & 1),
         (unsigned)((bytes[5] >> 5) & 1),
         (unsigned)((bytes[5] >> 6) & 1)]);
-    if (!bytesOK) return NO;
-    const unsigned bit = 45;
-    const size_t byteIdx = bit / 8; /* 5 */
-    const uint8_t bitVal = (uint8_t)(1u << (bit % 8)); /* 0x20 */
-    if (bytes[byteIdx] & bitVal) {
-        TCTweakCoreWatcherLog(@"EPTRAP bit45 already set");
-        return YES;
+    return bytesOK && ((bytes[5] & 0x20) != 0);
+}
+
+/* Scan every process for a mach trap filter mask that either is NULL or has
+ * bit 45 (task_for_pid) set. Such a process is not stopped by Protobox's
+ * syscall-mach policy for task_for_pid. Read-only over KRW. */
+static void EPScanTrapMaskCandidates(TCKernel *kernel) {
+    static BOOL didScan = NO;
+    if (didScan) return;
+    didScan = YES;
+    NSArray<TCProcessInfo *> *all = TCProcess.shared.allProcesses;
+    unsigned scanned = 0, nullMask = 0, bit45Set = 0, unreadable = 0;
+    unsigned logged = 0;
+    for (TCProcessInfo *pi in all) {
+        if (!pi.procAddress) continue;
+        uint64_t roRaw = 0, rawMask = 0;
+        if (!EPRead(kernel, pi.procAddress + 0x18, &roRaw, 8)) {
+            unreadable++;
+            continue;
+        }
+        uint64_t ro = EPNormalizePointer(roRaw);
+        if (!EPIsKernelPointer(ro) ||
+            !EPRead(kernel, ro + 0x50, &rawMask, 8)) {
+            unreadable++;
+            continue;
+        }
+        scanned++;
+        if (!rawMask) {
+            nullMask++;
+            if (logged < 80) {
+                logged++;
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPSCAN cand name=%@ pid=%d uid=%u proc=0x%llx "
+                    @"trapMask=NULL",
+                    pi.name, pi.pid, (unsigned)pi.uid,
+                    (unsigned long long)pi.procAddress]);
+            }
+            continue;
+        }
+        uint64_t mask = EPNormalizePointer(rawMask);
+        uint8_t b[16] = {0};
+        if (!EPIsKernelPointer(mask) ||
+            !EPRead(kernel, mask, b, sizeof(b))) {
+            unreadable++;
+            continue;
+        }
+        if (b[5] & 0x20) {
+            bit45Set++;
+            if (logged < 80) {
+                logged++;
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPSCAN cand name=%@ pid=%d uid=%u proc=0x%llx "
+                    @"trapMask=0x%llx bit45=1",
+                    pi.name, pi.pid, (unsigned)pi.uid,
+                    (unsigned long long)pi.procAddress,
+                    (unsigned long long)mask]);
+            }
+        }
     }
-    uint64_t pte = 0;
-    BOOL pteOK = EPKernelLeafInfo(kernel, mask + byteIdx, &pte);
-    BOOL directRW = pteOK && ((pte >> 7) & 1) == 0;
-    uint64_t pa = 0;
-    NSString *why = nil;
-    BOOL walkOK = EPKernelVAToPA(kernel, mask + byteIdx, &pa, &why);
-    uint64_t page = walkOK ? (pa & ~0x3fffULL) : 0;
-    uint64_t alias = page ? EPApertureAlias(kernel, page) : 0;
-    uint64_t apte = 0;
-    BOOL apteOK = alias && EPKernelLeafInfo(kernel, alias, &apte);
-    BOOL aliasRW = apteOK && ((apte >> 7) & 1) == 0;
     TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"EPTRAP walkOK=%d pa=0x%llx page=0x%llx alias=0x%llx pte=0x%llx directRW=%d apte=0x%llx aliasRW=%d why=%@",
-        walkOK, (unsigned long long)pa, (unsigned long long)page,
-        (unsigned long long)alias, (unsigned long long)pte, directRW,
-        (unsigned long long)apte, aliasRW, why ?: @"none"]);
-    if (!alias || !aliasRW) {
-        TCTweakCoreWatcherLog(@"EPTRAP no writable aperture alias; mask untouched");
+        @"EPSCAN done procs=%lu scanned=%u nullMask=%u bit45Set=%u "
+        @"unreadable=%u",
+        (unsigned long)all.count, scanned, nullMask, bit45Set, unreadable]);
+}
+
+/* Try to publish a bootstrap Mach service from Hvrizxn so SpringBoard can
+ * gift us a send right to its task port through a Mach port descriptor
+ * (no task_for_pid / mach trap filter involved). */
+typedef int (*TCBootstrapCheckInFn)(mach_port_t, const char *, mach_port_t *);
+typedef int (*TCBootstrapRegisterFn)(mach_port_t, const char *, mach_port_t);
+static mach_port_t gEPGiftRecvPort = MACH_PORT_NULL;
+static char gEPGiftName[64] = "com.hvrizxn.velvet.tfrelay";
+static BOOL gEPGiftPrepared = NO;
+static BOOL gEPGiftTried = NO;
+
+static BOOL EPTryPrepareGiftPort(void) {
+    if (gEPGiftTried) return gEPGiftPrepared;
+    gEPGiftTried = YES;
+    void *bpSym = dlsym(RTLD_DEFAULT, "bootstrap_port");
+    mach_port_t bp = bpSym ? *(mach_port_t *)bpSym : MACH_PORT_NULL;
+    TCBootstrapCheckInFn checkIn =
+        (TCBootstrapCheckInFn)dlsym(RTLD_DEFAULT, "bootstrap_check_in");
+    TCBootstrapRegisterFn registerFn =
+        (TCBootstrapRegisterFn)dlsym(RTLD_DEFAULT, "bootstrap_register");
+    mach_port_t rcv = MACH_PORT_NULL;
+    kern_return_t kr = mach_port_allocate(mach_task_self(),
+        MACH_PORT_RIGHT_RECEIVE, &rcv);
+    kern_return_t ir = KERN_FAILURE;
+    if (kr == KERN_SUCCESS && rcv) {
+        ir = mach_port_insert_right(mach_task_self(), rcv, rcv,
+            MACH_MSG_TYPE_MAKE_SEND);
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPGIFT setup bpSym=%d bp=%u checkIn=%d register=%d alloc=0x%x "
+        @"port=%u insert=0x%x name=%s",
+        bpSym != NULL, bp, checkIn != NULL, registerFn != NULL, kr, rcv, ir,
+        gEPGiftName]);
+    if (kr != KERN_SUCCESS || !rcv) return NO;
+    gEPGiftRecvPort = rcv;
+    if (checkIn && bp) {
+        mach_port_t sp = MACH_PORT_NULL;
+        kern_return_t cr = checkIn(bp, gEPGiftName, &sp);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPGIFT check_in ret=0x%x sp=%u", cr, sp]);
+        if (cr == KERN_SUCCESS) {
+            gEPGiftPrepared = YES;
+            return YES;
+        }
+    }
+    if (registerFn && bp) {
+        kern_return_t rr = registerFn(bp, gEPGiftName, rcv);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPGIFT register ret=0x%x", rr]);
+        if (rr == KERN_SUCCESS) {
+            gEPGiftPrepared = YES;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/* Use the prepared bootstrap service from SpringBoard: look it up, send
+ * SpringBoard's mach_task_self port right to Hvrizxn in a Mach message,
+ * receive it locally, then call mach_vm_remap(target=SpringBoard,
+ * source=Hvrizxn) from Hvrizxn. */
+static BOOL EPGiftTryRemap(TCKernel *kernel, uint64_t sbMap, uint64_t mapSize,
+                           uint64_t alignedSrc, uint32_t sbTaskPort,
+                           uint64_t scratch, uint64_t funcOff,
+                           BOOL *attempted, NSString **summary,
+                           NSError **error) {
+    extern int mach_vm_remap(uint32_t, uint64_t *, uint64_t, uint64_t, int,
+                             uint32_t, uint64_t, int, int *, int *, int);
+    *attempted = NO;
+    if (!gEPGiftPrepared || gEPGiftRecvPort == MACH_PORT_NULL) return NO;
+    *attempted = YES;
+    NSError *e = nil;
+    void *bpSym = dlsym(RTLD_DEFAULT, "bootstrap_port");
+    if (!bpSym) {
+        TCTweakCoreWatcherLog(@"EPGIFT bootstrap_port symbol missing");
+        if (error) *error = EPError(50, @"bootstrap_port missing");
         return NO;
     }
-    uint8_t value = (uint8_t)(bytes[byteIdx] | bitVal);
-    BOOL wrote = EPWriteKernelRO(kernel, mask + byteIdx, &value, 1);
-    uint8_t back = 0;
-    BOOL backOK = EPRead(kernel, mask + byteIdx, &back, 1);
+    uint32_t sbBp = 0;
+    BOOL bpRead = krw_duo_general_read((uint64_t)(uintptr_t)bpSym, &sbBp, 4,
+                                       &e);
     TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"EPTRAP bit45 aperture write wrote=%d backOK=%d byte=0x%02x bit45=%u",
-        wrote, backOK, back, (unsigned)((back & bitVal) ? 1 : 0)]);
-    return wrote && backOK && (back & bitVal);
+        @"EPGIFT sb bootstrap_port sym=0x%llx read=%d value=%u",
+        (unsigned long long)(uintptr_t)bpSym, bpRead, sbBp]);
+    if (!bpRead || !sbBp) {
+        if (error) *error = EPError(51, @"SpringBoard bootstrap_port unreadable");
+        return NO;
+    }
+    char nameBuf[64] = {0};
+    snprintf(nameBuf, sizeof(nameBuf), "%s", gEPGiftName);
+    (void)krw_duo_general_write(scratch + 0x100, nameBuf, sizeof(nameBuf), &e);
+    uint32_t zero32 = 0;
+    (void)krw_duo_general_write(scratch + 0x140, &zero32, 4, &e);
+    uint64_t lookupArgs[8] = {(uint64_t)sbBp, scratch + 0x100,
+        scratch + 0x140, 0, 0, 0, 0, 0};
+    uint64_t lookupRet = ~0ULL;
+    NSError *lkErr = nil;
+    EPMsgbuf mbLookup = EPMsgbufSnapshot(kernel);
+    BOOL lookupOK = krw_duo_general_call_name("bootstrap_look_up",
+        lookupArgs, &lookupRet, &lkErr);
+    EPLogMsgbufDelta(kernel, mbLookup, @"EPGIFT_LOOKUP");
+    uint32_t servicePort = 0;
+    (void)krw_duo_general_read(scratch + 0x140, &servicePort, 4, &e);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPGIFT lookup callOK=%d ret=0x%x servicePort=%u err=%@",
+        lookupOK, (uint32_t)lookupRet, servicePort,
+        lkErr.localizedDescription ?: @"none"]);
+    if (!lookupOK || (uint32_t)lookupRet != 0 || !servicePort) {
+        if (error) *error = EPError(52, [NSString stringWithFormat:
+            @"bootstrap_look_up failed callOK=%d ret=0x%x port=%u",
+            lookupOK, (uint32_t)lookupRet, servicePort]);
+        return NO;
+    }
+
+    typedef struct {
+        mach_msg_header_t header;
+        mach_msg_body_t body;
+        mach_msg_port_descriptor_t port;
+    } TCGiftMessage;
+    TCGiftMessage msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.header.msgh_bits =
+        MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
+    msg.header.msgh_size = (mach_msg_size_t)sizeof(msg);
+    msg.header.msgh_remote_port = servicePort;
+    msg.header.msgh_local_port = MACH_PORT_NULL;
+    msg.header.msgh_id = 0x48565258;
+    msg.body.msgh_descriptor_count = 1;
+    msg.port.name = sbTaskPort;
+    msg.port.pad1 = 0;
+    msg.port.pad2 = 0;
+    msg.port.disposition = MACH_MSG_TYPE_COPY_SEND;
+    msg.port.type = MACH_MSG_PORT_DESCRIPTOR;
+    BOOL msgWrote = krw_duo_general_write(scratch + 0x200, &msg,
+                                          sizeof(msg), &e);
+    uint64_t msgArgs[8] = {scratch + 0x200, MACH_SEND_MSG,
+        (uint64_t)sizeof(msg), 0, 0, 0, 0, 0};
+    uint64_t msgRet = ~0ULL;
+    NSError *mgErr = nil;
+    EPMsgbuf mbSend = EPMsgbufSnapshot(kernel);
+    BOOL sendOK = msgWrote && krw_duo_general_call_name("mach_msg",
+        msgArgs, &msgRet, &mgErr);
+    EPLogMsgbufDelta(kernel, mbSend, @"EPGIFT_SEND");
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPGIFT mach_msg wrote=%d callOK=%d ret=0x%x size=%zu err=%@",
+        msgWrote, sendOK, (uint32_t)msgRet, sizeof(msg),
+        mgErr.localizedDescription ?: @"none"]);
+    if (!sendOK || (uint32_t)msgRet != 0) {
+        if (error) *error = EPError(53, [NSString stringWithFormat:
+            @"mach_msg gift failed write=%d callOK=%d ret=0x%x",
+            msgWrote, sendOK, (uint32_t)msgRet]);
+        return NO;
+    }
+
+    uint8_t rbuf[0x200];
+    memset(rbuf, 0, sizeof(rbuf));
+    kern_return_t rkr = mach_msg((mach_msg_header_t *)rbuf,
+        MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(rbuf), gEPGiftRecvPort,
+        1500, MACH_PORT_NULL);
+    uint32_t giftedPort = 0, descCount = 0, descType = 0xffffffffu;
+    if (rkr == MACH_MSG_SUCCESS) {
+        mach_msg_header_t *rh = (mach_msg_header_t *)rbuf;
+        if (rh->msgh_bits & MACH_MSGH_BITS_COMPLEX) {
+            mach_msg_body_t *body = (mach_msg_body_t *)(rh + 1);
+            descCount = body->msgh_descriptor_count;
+            if (descCount >= 1) {
+                mach_msg_port_descriptor_t *pd =
+                    (mach_msg_port_descriptor_t *)(body + 1);
+                descType = pd->type;
+                if (pd->type == MACH_MSG_PORT_DESCRIPTOR) {
+                    giftedPort = pd->name;
+                }
+            }
+        }
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPGIFT recv kr=0x%x port=%u descCount=%u descType=0x%x",
+        rkr, giftedPort, descCount, descType]);
+    if (rkr != MACH_MSG_SUCCESS || !giftedPort) {
+        if (error) *error = EPError(54, [NSString stringWithFormat:
+            @"gift receive failed kr=0x%x port=%u", rkr, giftedPort]);
+        return NO;
+    }
+
+    uint64_t targetAddr = 0;
+    int curProt = VM_PROT_READ | VM_PROT_EXECUTE;
+    int maxProt = VM_PROT_READ | VM_PROT_EXECUTE;
+    EPMsgbuf mbLocal = EPMsgbufSnapshot(kernel);
+    int rr = mach_vm_remap(giftedPort, &targetAddr, mapSize, 0,
+        1 /* VM_FLAGS_ANYWHERE */, mach_task_self(), alignedSrc,
+        0 /* copy = FALSE */, &curProt, &maxProt, 0 /* VM_INHERIT_NONE */);
+    EPLogMsgbufDelta(kernel, mbLocal, @"EPGIFT_REMAP");
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPGIFT remap ret=0x%x addr=0x%llx cur=0x%x max=0x%x",
+        (uint32_t)rr, (unsigned long long)targetAddr, curProt, maxProt]);
+    if (rr != 0 || !targetAddr) {
+        if (error) *error = EPError(55, [NSString stringWithFormat:
+            @"gift mach_vm_remap ret=0x%x addr=0x%llx",
+            (uint32_t)rr, (unsigned long long)targetAddr]);
+        return NO;
+    }
+    uint64_t entry = 0;
+    uint32_t flags = 0, scanned = 0;
+    BOOL found = EPFindEntry(kernel, sbMap, targetAddr, &entry, &flags,
+                             &scanned);
+    if (found) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPGIFT entry=0x%llx scanned=%u %@",
+            (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
+    } else {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPGIFT entry lookup failed scanned=%u", scanned]);
+    }
+    uint32_t prot = (flags & EPFlagProtMask) >> EPFlagProtShift;
+    BOOL mappedExec = found && (curProt & VM_PROT_EXECUTE) &&
+        (flags & EPFlagCSMAssociated) && (prot & VM_PROT_EXECUTE);
+    if (mappedExec) {
+        uint64_t fn = targetAddr + funcOff;
+        uint64_t markerRet = 0;
+        NSError *callErr = nil;
+        BOOL callOK = krw_duo_general_call_address(fn, NULL, &markerRet,
+                                                   &callErr);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPGIFT marker call fn=0x%llx ok=%d result=0x%llx err=%@",
+            (unsigned long long)fn, callOK,
+            (unsigned long long)markerRet,
+            callErr.localizedDescription ?: @"none"]);
+        if (callOK && (uint32_t)markerRet == 0x5151u) {
+            if (summary) *summary = [NSString stringWithFormat:
+                @"gift remap=0x%llx entry=0x%llx flags=0x%08x marker=0x%llx",
+                (unsigned long long)targetAddr, (unsigned long long)entry,
+                flags, (unsigned long long)markerRet];
+            return YES;
+        }
+    } else {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPGIFT skip marker mappedExec=%d csm=%u prot=0x%x",
+            mappedExec, (flags & EPFlagCSMAssociated) ? 1 : 0, prot]);
+    }
+    if (error) *error = EPError(56, [NSString stringWithFormat:
+        @"gift remap failed addr=0x%llx flags=0x%08x csm=%u prot=0x%x",
+        (unsigned long long)targetAddr, flags,
+        (flags & EPFlagCSMAssociated) ? 1 : 0, prot]);
+    return NO;
 }
 
 /* Cross-task executable remap test: remap TweakCoreHook.dylib's __TEXT
@@ -2539,9 +2811,9 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
     }
 
     {
-        BOOL trapPatched = EPPatchSpringBoardMachTrap45(kernel);
+        BOOL trapBit45 = EPLogSpringBoardTrapMask(kernel);
         TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"EPTRAP patch result=%d", trapPatched]);
+            @"EPTRAP bit45=%d (read-only)", trapBit45]);
     }
 
     NSError *e = nil;
@@ -2572,6 +2844,31 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
     }
     uint8_t z[0x40] = {0};
     (void)krw_duo_general_write(scratch, z, sizeof(z), &e);
+    {
+        BOOL giftPrepared = EPTryPrepareGiftPort();
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPGIFT prepared=%d name=%s", giftPrepared, gEPGiftName]);
+        BOOL giftAttempted = NO;
+        NSString *giftSummary = nil;
+        NSError *giftError = nil;
+        if (giftPrepared) {
+            BOOL giftOK = EPGiftTryRemap(kernel, map, mapSize, alignedSrc,
+                sbTaskPort, scratch, funcOff, &giftAttempted, &giftSummary,
+                &giftError);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPGIFT %@: %@", giftOK ? @"PASS" : @"FAIL",
+                giftOK ? (giftSummary ?: @"") :
+                    (giftError.localizedDescription ?: @"unknown")]);
+            if (giftAttempted) {
+                if (giftOK) {
+                    if (summary) *summary = giftSummary;
+                    return YES;
+                }
+                if (error) *error = giftError ?: EPError(57, @"gift path failed");
+                return NO;
+            }
+        }
+    }
     NSError *tfpErr = nil;
     uint64_t tfpArgs[8] = {(uint64_t)sbTaskPort,
         (uint64_t)(uint32_t)selfPid, scratch, 0, 0, 0, 0, 0};
