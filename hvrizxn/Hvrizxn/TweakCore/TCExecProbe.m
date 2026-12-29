@@ -3410,18 +3410,53 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
     uint32_t scanned = 0;
     BOOL found = targetAddr && EPFindEntry(kernel, map, targetAddr, &entry,
                                            &flags, &scanned);
+    uint32_t postFlags = flags;
+    BOOL patched = NO;
+    BOOL protectCalled = NO;
+    uint32_t protectRet = 0xffffffffu;
     if (found) {
         TCTweakCoreWatcherLog([NSString stringWithFormat:
             @"EPREMAP entry=0x%llx scanned=%u %@",
             (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
+        uint32_t oldF = 0, newF = 0;
+        patched = EPPatchEntryFlags(kernel, entry, &oldF, &newF);
+        uint64_t back = 0;
+        (void)EPRead(kernel, entry + EPEntryFlagsOffset, &back, 8);
+        postFlags = (uint32_t)(back & 0xffffffffULL);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPREMAP patch entry=0x%llx ok=%d old=0x%x new=0x%x back=0x%x %@",
+            (unsigned long long)entry, patched, oldF, newF, postFlags,
+            EPDescribeFlags(postFlags)]);
+        if (patched && remapOK && remapCode == 0) {
+            uint64_t protArgs[8] = {(uint64_t)sbTaskPort, targetAddr,
+                mapSize, 0, VM_PROT_READ | VM_PROT_EXECUTE, 0, 0, 0};
+            uint64_t protRet = ~0ULL;
+            NSError *protErr = nil;
+            EPMsgbuf mbProt = EPMsgbufSnapshot(kernel);
+            BOOL protOK = krw_duo_general_call_name("mach_vm_protect",
+                protArgs, &protRet, &protErr);
+            EPLogMsgbufDelta(kernel, mbProt, @"EPREMAP_PROT");
+            protectCalled = YES;
+            protectRet = protOK ? (uint32_t)protRet : 0xffffffffu;
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPREMAP mach_vm_protect ok=%d ret=0x%x err=%@",
+                protOK, (unsigned)protectRet,
+                protErr.localizedDescription ?: @"none"]);
+            uint64_t back2 = 0;
+            if (EPRead(kernel, entry + EPEntryFlagsOffset, &back2, 8))
+                postFlags = (uint32_t)(back2 & 0xffffffffULL);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPREMAP post-protect entry=0x%llx %@",
+                (unsigned long long)entry, EPDescribeFlags(postFlags)]);
+        }
     } else if (targetAddr) {
         TCTweakCoreWatcherLog([NSString stringWithFormat:
             @"EPREMAP entry lookup failed scanned=%u", scanned]);
     }
-    uint32_t prot = (flags & EPFlagProtMask) >> EPFlagProtShift;
-    BOOL mappedExec = remapOK && remapCode == 0 && targetAddr &&
-        (curProt & VM_PROT_EXECUTE) && found &&
-        (flags & EPFlagCSMAssociated) && (prot & VM_PROT_EXECUTE);
+    uint32_t prot = (postFlags & EPFlagProtMask) >> EPFlagProtShift;
+    BOOL mappedExec = remapOK && remapCode == 0 && targetAddr && found &&
+        (postFlags & EPFlagCSMAssociated) && (prot & VM_PROT_EXECUTE) &&
+        (!protectCalled || protectRet == 0);
     uint64_t markerRet = 0;
     BOOL markerOK = NO;
     if (mappedExec) {
