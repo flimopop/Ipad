@@ -1559,6 +1559,7 @@ static BOOL EPTextPatchProbe(TCKernel *kernel, uint64_t selfProc) {
 }
 
 static void EPScanTrapMaskCandidates(TCKernel *kernel);
+static BOOL EPSandboxDiffProbe(TCKernel *kernel);
 
 BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
     TCKernel *kernel = TCKernel.shared;
@@ -1691,6 +1692,7 @@ BOOL TCExecProbeSelfTest(NSString **summary, NSError **error) {
                         amfiSlot, sbSlot);
     }
     EPScanTrapMaskCandidates(kernel);
+    (void)EPSandboxDiffProbe(kernel);
     void *page = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANON, -1, 0);
     if (page == MAP_FAILED) {
@@ -2523,6 +2525,77 @@ static void EPScanTrapMaskCandidates(TCKernel *kernel) {
     }
 }
 
+/* Snapshot Sandbox kext __DATA/__bss, trigger distinct sandbox denials via
+ * local task_for_pid on a few pids, snapshot again and print changed bytes.
+ * The duplicate-report cache/lock globals are expected to change here. */
+static BOOL EPSandboxDiffProbe(TCKernel *kernel) {
+    static BOOL did = NO;
+    if (did) return NO;
+    did = YES;
+    const uint64_t staticBase = 0xfffffe000b854c30ULL;
+    const size_t size = 0x1551c;
+    const size_t chunk = 0x1000;
+    uint64_t base = staticBase + kernel.kernelSlide;
+    uint8_t *before = malloc(size);
+    uint8_t *after = malloc(size);
+    if (!before || !after) {
+        free(before);
+        free(after);
+        return NO;
+    }
+    memset(before, 0, size);
+    memset(after, 0, size);
+    BOOL r1 = YES;
+    for (size_t off = 0; off < size; off += chunk) {
+        size_t n = size - off < chunk ? size - off : chunk;
+        if (!EPRead(kernel, base + off, before + off, n)) {
+            r1 = NO;
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPSBDIFF read1 fail off=0x%zx", off]);
+            break;
+        }
+    }
+    extern int task_for_pid(uint32_t, int, uint32_t *);
+    int pids[4] = {37, 73, 1, 37};
+    for (int i = 0; i < 4; ++i) {
+        uint32_t port = 0;
+        int ret = task_for_pid(mach_task_self(), pids[i], &port);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPSBDIFF tfp pid=%d ret=0x%x port=%u",
+            pids[i], (uint32_t)ret, port]);
+    }
+    BOOL r2 = YES;
+    for (size_t off = 0; off < size; off += chunk) {
+        size_t n = size - off < chunk ? size - off : chunk;
+        if (!EPRead(kernel, base + off, after + off, n)) {
+            r2 = NO;
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPSBDIFF read2 fail off=0x%zx", off]);
+            break;
+        }
+    }
+    unsigned diffs = 0;
+    if (r1 && r2) {
+        for (size_t off = 0; off < size; ++off) {
+            if (before[off] != after[off]) {
+                diffs++;
+                if (diffs <= 160) {
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"EPSBDIFF off=0x%05zx va=0x%llx %02x->%02x",
+                        off, (unsigned long long)(base + off),
+                        before[off], after[off]]);
+                }
+            }
+        }
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSBDIFF done r1=%d r2=%d size=0x%zx diffs=%u",
+        r1, r2, size, diffs]);
+    free(before);
+    free(after);
+    return diffs > 0;
+}
+
 /* Try to publish a bootstrap Mach service from Hvrizxn so SpringBoard can
  * gift us a send right to its task port through a Mach port descriptor
  * (no task_for_pid / mach trap filter involved). */
@@ -3077,21 +3150,6 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
                 if (error) *error = giftError ?: EPError(57, @"gift path failed");
                 return NO;
             }
-        }
-    }
-    {
-        NSString *localSummary = nil;
-        NSError *localError = nil;
-        BOOL localOK = EPTryLocalExecInSpringBoard(kernel, scratch,
-                                                   &localSummary,
-                                                   &localError);
-        TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"EPLOCAL %@: %@", localOK ? @"PASS" : @"FAIL",
-            localOK ? (localSummary ?: @"") :
-                (localError.localizedDescription ?: @"unknown")]);
-        if (localOK) {
-            if (summary) *summary = localSummary;
-            return YES;
         }
     }
     NSError *tfpErr = nil;
