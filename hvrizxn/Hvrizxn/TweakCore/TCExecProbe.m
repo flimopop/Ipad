@@ -125,8 +125,23 @@ static BOOL EPIsKernelPointer(uint64_t value) {
     return value >= 0xffff800000000000ULL && value != ~0ULL;
 }
 
+/* 24A446 copy_validate_kernel_addr accepts KVA
+ * [0xfffffe0000000000, 0xfffffed000000000) and the physmap/TXM aperture
+ * range [0xfffffd0000000000, 0xfffffe0000000000). Anything else panics in
+ * copyio, so reject before issuing a KRW read. */
+static BOOL EPIsValidKernelVA(uint64_t value) {
+    if (value >= 0xfffffe0000000000ULL && value < 0xfffffed000000000ULL)
+        return YES;
+    if (value >= 0xfffffd0000000000ULL && value < 0xfffffe0000000000ULL)
+        return YES;
+    return NO;
+}
+
 static BOOL EPRead(TCKernel *kernel, uint64_t address, void *buffer,
                    size_t size) {
+    if (!buffer || !size || !EPIsValidKernelVA(address) ||
+        address > 0xffffffffffffffffULL - size)
+        return NO;
     if ([kernel readAddress:address buffer:buffer size:size]) return YES;
     usleep(5000);
     return [kernel readAddress:address buffer:buffer size:size];
@@ -163,7 +178,7 @@ static uint64_t EPMapForTask(TCKernel *kernel, uint64_t task) {
     if (!EPRead(kernel, task + EPTaskMapOffset, &mapRaw, sizeof(mapRaw)))
         return 0;
     uint64_t map = EPNormalizePointer(mapRaw);
-    return EPIsKernelPointer(map) ? map : 0;
+    return EPIsValidKernelVA(map) ? map : 0;
 }
 
 static BOOL EPEntryFlags(TCKernel *kernel, uint64_t entry, uint32_t *flagsOut) {
@@ -179,58 +194,69 @@ static BOOL EPFindEntry(TCKernel *kernel, uint64_t map, uint64_t va,
                         uint64_t *entryOut, uint32_t *flagsOut,
                         uint32_t *scannedOut) {
     uint64_t starts[2] = {0, 0};
+    if (!map || !EPIsValidKernelVA(map)) {
+        if (scannedOut) *scannedOut = 0;
+        return NO;
+    }
     (void)EPRead(kernel, map + 0x00, &starts[0], sizeof(starts[0]));
     (void)EPRead(kernel, map + 0x08, &starts[1], sizeof(starts[1]));
+    uint64_t n0 = EPNormalizePointer(starts[0]);
+    uint64_t n1 = EPNormalizePointer(starts[1]);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPREMAP maphdr map=0x%llx h0=0x%llx(h=0x%llx) h1=0x%llx(h=0x%llx) "
+        @"va=0x%llx",
+        (unsigned long long)map, (unsigned long long)starts[0],
+        (unsigned long long)n0, (unsigned long long)starts[1],
+        (unsigned long long)n1, (unsigned long long)va]);
     uint32_t scanned = 0;
-    /* Fresh mmaps usually sit near the top of the chain: walk back from the
-     * tail first (entry +0x00 is the prev link) to keep socket-carrier reads
-     * short. Only read the link/range words (0x20 bytes) while scanning. */
-    uint64_t last = EPNormalizePointer(starts[1]);
-    if (EPIsKernelPointer(last) && last != map && (last & 0xf) == 0) {
-        uint64_t entry = last;
-        for (uint32_t i = 0; i < 512 && EPIsKernelPointer(entry); ++i) {
-            uint8_t raw[0x20];
-            if (!EPRead(kernel, entry, raw, sizeof(raw))) break;
-            uint64_t prevRaw = 0, start = 0, end = 0;
-            memcpy(&prevRaw, raw + EPEntryPrevOffset, sizeof(prevRaw));
-            memcpy(&start, raw + EPEntryStartOffset, sizeof(start));
-            memcpy(&end, raw + EPEntryEndOffset, sizeof(end));
-            scanned++;
-            if (start < end && va >= start && va < end) {
-                if (flagsOut) (void)EPEntryFlags(kernel, entry, flagsOut);
-                if (entryOut) *entryOut = entry;
-                if (scannedOut) *scannedOut = scanned;
-                return YES;
+    uint64_t cand[2] = {n0, n1};
+    /* Try both map header link words as entry-chain starts, walking in both
+     * directions (24A446 vm_map_entry links: prev +0x00, next +0x08,
+     * start +0x10, end +0x18, flags +0x38). Every pointer is validated
+     * against the copyio KVA range before reading. */
+    for (int s = 0; s < 2; ++s) {
+        for (int dir = 0; dir < 2; ++dir) {
+            uint64_t entry = cand[s];
+            if (!EPIsValidKernelVA(entry) || entry == map || (entry & 7))
+                continue;
+            unsigned logged = 0;
+            for (uint32_t i = 0; i < 4096 && EPIsValidKernelVA(entry); ++i) {
+                uint8_t raw[0x20];
+                if (!EPRead(kernel, entry, raw, sizeof(raw))) break;
+                uint64_t prevRaw = 0, nextRaw = 0, start = 0, end = 0;
+                memcpy(&prevRaw, raw + EPEntryPrevOffset, sizeof(prevRaw));
+                memcpy(&nextRaw, raw + EPEntryNextOffset, sizeof(nextRaw));
+                memcpy(&start, raw + EPEntryStartOffset, sizeof(start));
+                memcpy(&end, raw + EPEntryEndOffset, sizeof(end));
+                scanned++;
+                if (logged < 2) {
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"EPREMAP scan s=%d dir=%d i=%u entry=0x%llx "
+                        @"start=0x%llx end=0x%llx prevRaw=0x%llx "
+                        @"nextRaw=0x%llx",
+                        s, dir, i, (unsigned long long)entry,
+                        (unsigned long long)start, (unsigned long long)end,
+                        (unsigned long long)prevRaw,
+                        (unsigned long long)nextRaw]);
+                    logged++;
+                }
+                if (start < end && end <= 0x100000000000ULL &&
+                    va >= start && va < end) {
+                    if (flagsOut)
+                        (void)EPEntryFlags(kernel, entry, flagsOut);
+                    if (entryOut) *entryOut = entry;
+                    if (scannedOut) *scannedOut = scanned;
+                    return YES;
+                }
+                if (start >= end || end > 0x100000000000ULL) break;
+                uint64_t linkRaw = (dir == 0) ? nextRaw : prevRaw;
+                uint64_t link = EPNormalizePointer(linkRaw);
+                if (!EPIsValidKernelVA(link) || link == entry ||
+                    link == map || (link & 7) != 0)
+                    break;
+                entry = link;
             }
-            if (start >= end || end > 0x100000000000ULL) break;
-            uint64_t prev = EPNormalizePointer(prevRaw);
-            if (!EPIsKernelPointer(prev) || prev == entry || prev == map ||
-                (prev & 0xf) != 0)
-                break;
-            entry = prev;
         }
-    }
-    /* Forward pass from the head. */
-    uint64_t entry = EPNormalizePointer(starts[0]);
-    for (uint32_t i = 0; i < 20000 && EPIsKernelPointer(entry); ++i) {
-        uint8_t raw[0x20];
-        if (!EPRead(kernel, entry, raw, sizeof(raw))) break;
-        uint64_t nextRaw = 0, start = 0, end = 0;
-        memcpy(&nextRaw, raw + EPEntryNextOffset, sizeof(nextRaw));
-        memcpy(&start, raw + EPEntryStartOffset, sizeof(start));
-        memcpy(&end, raw + EPEntryEndOffset, sizeof(end));
-        scanned++;
-        if (start < end && va >= start && va < end) {
-            if (flagsOut) (void)EPEntryFlags(kernel, entry, flagsOut);
-            if (entryOut) *entryOut = entry;
-            if (scannedOut) *scannedOut = scanned;
-            return YES;
-        }
-        uint64_t next = EPNormalizePointer(nextRaw);
-        if (!EPIsKernelPointer(next) || next == entry || next == map ||
-            (next & 0xf) != 0)
-            break;
-        entry = next;
     }
     if (scannedOut) *scannedOut = scanned;
     return NO;
@@ -3078,6 +3104,9 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
     BOOL fromRO = NO;
     uint64_t task = EPTaskForProc(kernel, targetProcAddress, &fromRO);
     uint64_t map = task ? EPMapForTask(kernel, task) : 0;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPREMAP target task=0x%llx map=0x%llx fromRO=%d",
+        (unsigned long long)task, (unsigned long long)map, fromRO]);
     if (!task || !map) {
         if (error) *error = EPError(41, @"target task/map unavailable");
         return NO;
