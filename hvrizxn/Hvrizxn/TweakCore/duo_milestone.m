@@ -10862,21 +10862,33 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
                 uint32_t tstate = 0;
                 uint64_t topts = 0;
                 NSError *scanError = nil;
-                if (!RCRead32(cur + 0x1f0, &tstate, &scanError,
+                if (!RCRead32(cur + 0x1f8, &tstate, &scanError,
                               @"SpringBoard thread state") ||
                     !RCRead64(cur + o->thread_options, &topts, &scanError,
                               @"SpringBoard thread options")) {
                     break;
                 }
+                uint64_t cpuData = 0, activeRaw = 0;
+                BOOL activeNow = NO;
+                NSError *cpuScanError = nil;
+                if (RCReadPointer(cur + o->thread_machine_cpu_data,
+                                  &cpuData, &cpuScanError,
+                                  @"SpringBoard thread cpu data") &&
+                    cpuData &&
+                    RCRead64(cpuData + o->cpu_active_thread,
+                             &activeRaw, &cpuScanError,
+                             @"SpringBoard cpu active thread")) {
+                    activeNow = (RCPointerForAccess(activeRaw) == cur);
+                }
                 RCLog(logger,
-                      @"RC DUO TARGET_SCAN idx=%u thread=0x%016llx state=0x%x options=0x%016llx",
-                      index, cur, tstate, topts);
+                      @"RC DUO TARGET_SCAN idx=%u thread=0x%016llx state=0x%x options=0x%016llx active=%d",
+                      index, cur, tstate, topts, activeNow);
                 BOOL blocked = (tstate & (0x01U | 0x02U | 0x08U |
                                           0x10U | 0x20U | 0x80U)) != 0;
                 BOOL unusable = (tstate & (0x02U | 0x08U |
                                             0x10U | 0x20U | 0x80U)) != 0;
-                BOOL runnable = (tstate & 0x04U) != 0 && !blocked &&
-                    (topts & RCThreadInMachException) == 0;
+                BOOL runnable = ((tstate & 0x04U) != 0 && !blocked) ||
+                    activeNow;
                 if (index != 0 && (topts & RCThreadInMachException) == 0) {
                     if (runnable && !nonMainRunnable) {
                         nonMainRunnable = cur;
@@ -11218,7 +11230,7 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
     RCLog(logger, @"RC DUO INJECT ast=0x%x code=0x%016llx state=issued",
           RCASTGuard, guardCode);
 
-    if (!RCWaitException(exceptionPort, &firstException, 3500,
+    if (!RCWaitException(exceptionPort, &firstException, 8000,
                          &operationError, @"SpringBoard EXC_GUARD")) {
         goto cleanup;
     }
