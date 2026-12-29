@@ -2375,6 +2375,89 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
         return NO;
     }
 
+    {
+        /* Alternative path: Hvrizxn itself fetches SpringBoard's task port
+         * (get_task_with_flavor MAC hook) and drives mach_vm_remap with
+         * target_task = sbPortLocal, source_task = self. */
+        extern int task_for_pid(uint32_t, int, uint32_t *);
+        extern int mach_vm_remap(uint32_t, uint64_t *, uint64_t, uint64_t,
+                                 int, uint32_t, uint64_t, int, int *, int *,
+                                 int);
+        TCProcessInfo *sbLocal = [TCProcess.shared processNamed:@"SpringBoard"];
+        uint32_t sbPortLocal = 0;
+        EPMsgbuf mbTfp = EPMsgbufSnapshot(kernel);
+        errno = 0;
+        int tfpLocalRet = (sbLocal && sbLocal.pid > 1) ?
+            task_for_pid(mach_task_self(), sbLocal.pid, &sbPortLocal) :
+            0xffffffff;
+        int tfpLocalErr = errno;
+        EPLogMsgbufDelta(kernel, mbTfp, @"EPREMAP_TFPLOCAL");
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPREMAP local task_for_pid(sb=%d) ret=0x%x port=%u errno=%d",
+            (int)(sbLocal.pid ?: -1), (uint32_t)tfpLocalRet, sbPortLocal,
+            tfpLocalErr]);
+        if ((uint32_t)tfpLocalRet == 0 && sbPortLocal) {
+            uint64_t localAddr = 0;
+            int localCur = VM_PROT_READ | VM_PROT_EXECUTE;
+            int localMax = VM_PROT_READ | VM_PROT_EXECUTE;
+            EPMsgbuf mbRemap = EPMsgbufSnapshot(kernel);
+            int remapRet = mach_vm_remap(sbPortLocal, &localAddr, mapSize, 0,
+                1 /* VM_FLAGS_ANYWHERE */, mach_task_self(), alignedSrc,
+                0 /* copy = FALSE */, &localCur, &localMax,
+                0 /* VM_INHERIT_NONE */);
+            EPLogMsgbufDelta(kernel, mbRemap, @"EPREMAP_LOCALREMAP");
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPREMAP local mach_vm_remap ret=0x%x addr=0x%llx cur=0x%x max=0x%x",
+                (uint32_t)remapRet, (unsigned long long)localAddr,
+                localCur, localMax]);
+            uint32_t lflags = 0;
+            uint64_t lentry = 0;
+            uint32_t lscanned = 0;
+            BOOL lfound = localAddr && EPFindEntry(kernel, map, localAddr,
+                                                   &lentry, &lflags,
+                                                   &lscanned);
+            if (lfound) {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPREMAP local entry=0x%llx scanned=%u %@",
+                    (unsigned long long)lentry, lscanned,
+                    EPDescribeFlags(lflags)]);
+            } else if (localAddr) {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPREMAP local entry lookup failed scanned=%u", lscanned]);
+            }
+            uint32_t lprot = (lflags & EPFlagProtMask) >> EPFlagProtShift;
+            if ((uint32_t)remapRet == 0 && localAddr &&
+                (localCur & VM_PROT_EXECUTE) && lfound &&
+                (lflags & EPFlagCSMAssociated) &&
+                (lprot & VM_PROT_EXECUTE)) {
+                uint64_t fn = localAddr + funcOff;
+                uint64_t markerRet = 0;
+                NSError *callErr = nil;
+                BOOL callOK = krw_duo_general_call_address(fn, NULL,
+                                                           &markerRet,
+                                                           &callErr);
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPREMAP local marker call fn=0x%llx ok=%d result=0x%llx err=%@",
+                    (unsigned long long)fn, callOK,
+                    (unsigned long long)markerRet,
+                    callErr.localizedDescription ?: @"none"]);
+                if (callOK && (uint32_t)markerRet == 0x5151u) {
+                    if (summary) *summary = [NSString stringWithFormat:
+                        @"local remap=0x%llx entry=0x%llx flags=0x%08x marker=0x%llx",
+                        (unsigned long long)localAddr,
+                        (unsigned long long)lentry, lflags,
+                        (unsigned long long)markerRet];
+                    return YES;
+                }
+            }
+            if (error) *error = EPError(49, [NSString stringWithFormat:
+                @"local remap failed ret=0x%x addr=0x%llx cur=0x%x flags=0x%08x",
+                (uint32_t)remapRet, (unsigned long long)localAddr, localCur,
+                lflags]);
+            return NO;
+        }
+    }
+
     NSError *e = nil;
     uint64_t selfSymAddr = (uint64_t)(uintptr_t)
         dlsym(RTLD_DEFAULT, "mach_task_self_");
@@ -2407,8 +2490,10 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
     uint64_t tfpArgs[8] = {(uint64_t)sbTaskPort,
         (uint64_t)(uint32_t)selfPid, scratch, 0, 0, 0, 0, 0};
     uint64_t tfpRet = ~0ULL;
+    EPMsgbuf mbDuoTfp = EPMsgbufSnapshot(kernel);
     BOOL tfpOK = krw_duo_general_call_name("task_for_pid", tfpArgs,
                                            &tfpRet, &tfpErr);
+    EPLogMsgbufDelta(kernel, mbDuoTfp, @"EPREMAP_TFPDUO");
     uint32_t hvPort = 0;
     BOOL hvOK = krw_duo_general_read(scratch, &hvPort, sizeof(hvPort), &e);
     uint32_t tfpCode = tfpOK ? (uint32_t)tfpRet : 0xffffffffu;
