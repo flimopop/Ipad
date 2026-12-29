@@ -3167,7 +3167,7 @@ static void EPProcMemProbe(TCKernel *kernel, uint64_t proc, const char *label) {
                     @"alias=0x%llx apte=0x%llx aliasOK=%d aliasWritable=%d",
                     label, (unsigned long long)start, (unsigned long long)pa,
                     (unsigned long long)leaf, (unsigned long long)alias,
-                    (unsigned long long)apte, aok, aw);
+                    (unsigned long long)apte, aok, aw]);
             } else {
                 TCTweakCoreWatcherLog([NSString stringWithFormat:
                     @"EPMEM %s rw va=0x%llx walk failed",
