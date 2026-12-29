@@ -4267,6 +4267,7 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
                         fmProtOK, (uint32_t)fmProtRet,
                         fmProtErr.localizedDescription ?: @"none"]);
                     (void)fmProtErr;
+                    if (fmProtOK && (uint32_t)fmProtRet == 0) {
                     uint64_t fmMarker = fmAddr + funcOff;
                     uint64_t fmRet = 0;
                     EPMsgbuf mbCall = EPMsgbufSnapshot(kernel);
@@ -4278,6 +4279,7 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
                         (unsigned long long)fmMarker, fmCallOK,
                         (unsigned long long)fmRet,
                         fmErr.localizedDescription ?: @"none"]);
+                    }
                 }
             }
         }
