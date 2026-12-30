@@ -2047,16 +2047,21 @@ BOOL TCExecSpawnChildAttachProbe(NSString **summary, NSError **error) {
     char *spawnArgs[3] = { exe, (char *)"--tc-dummy-child", NULL };
     pid_t child = 0;
     errno = 0;
+    EPMsgbuf spawnSnap = EPMsgbufSnapshot(kernel);
     int sr = posix_spawn(&child, exe, NULL, &attr, spawnArgs,
                          *_NSGetEnviron());
     int sErr = errno;
     posix_spawnattr_destroy(&attr);
     ctx.finished = 1;
     pthread_join(helper, NULL);
+    EPLogMsgbufDelta(kernel, spawnSnap, @"EPSPAWN_SPAWN");
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"EPSPAWN spawn armed=%d sr=%d errno=%d child=%d verdictHit=%d "
+        @"hitSlot=0x%llx hitLr=0x%llx hitRes=0x%llx "
         @"lrFound=%d lrSlot=0x%llx lrLast=0x%llx mapSlot=0x%llx mapPatched=%d",
-        armed, sr, sErr, (int)child, ctx.verdictHit, ctx.lrFound,
+        armed, sr, sErr, (int)child, ctx.verdictHit,
+        (unsigned long long)ctx.hitSlot, (unsigned long long)ctx.hitLr,
+        (unsigned long long)ctx.hitRes, ctx.lrFound,
         (unsigned long long)ctx.lrSlot, (unsigned long long)ctx.lrLast,
         (unsigned long long)ctx.mapSlot, ctx.mapPatched]);
     BOOL sbAllowsOK = NO, sbAllowsBit = NO;

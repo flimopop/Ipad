@@ -355,6 +355,12 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 @"EPSPAWN %@: %@", spawnOK ? @"PASS" : @"FAIL",
                 spawnOK ? (spawnSummary ?: @"") :
                     (spawnError.localizedDescription ?: @"unknown")]);
+            if (!spawnOK) {
+                TCTweakCoreWatcherLog(@"EPSPAWN failed; skipping SpringBoard hook to avoid XNU_USER_DEBUG crash");
+                TCExecProbeSelfTest(NULL, NULL);
+                return [NSString stringWithFormat:@"EXPLOIT EPSPAWN failed: %@",
+                    spawnError.localizedDescription ?: @"unknown"];
+            }
         }
         NSError *hookError = nil;
         BOOL hooked = NO;
