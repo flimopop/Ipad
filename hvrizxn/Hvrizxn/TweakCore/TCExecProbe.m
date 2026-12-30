@@ -1895,6 +1895,9 @@ static int EPSpawnScanStack(TCKernel *kernel, EPSpawnPatchCtx *ctx,
                 ctx->hitWroteDeny = wroteDeny ? 1 : 0;
                 EPSpawnClearLock(kernel, ctx);
                 actions++;
+                /* Patch only the innermost parked Sandbox frame per scan
+                 * (EPSBLOCK geometry); outer frames may still be computing. */
+                break;
             }
         }
         /* 2) Track the highest active return address into kern_exec; its slot
