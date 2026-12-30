@@ -2,6 +2,7 @@
 #import "TCKernel.h"
 #import "TCProcess.h"
 #import "TCWatcher.h"
+#import "TCVirtualFS.h"
 #import "duo_milestone.h"
 #import "krw.h"
 
