@@ -4119,6 +4119,45 @@ static uint64_t EPBypassCredLabel(TCKernel *kernel, uint64_t proc) {
     return EPIsKernelPointer(lab) ? lab : 0;
 }
 
+/* Probe one ad-hoc dylib variant in Documents: log msgbuf around open() and
+ * mmap(R|X) so the exact AMFI Library Validation reason lands in watcher.log,
+ * and keep the RX mapping alive when the mapping succeeds. */
+static BOOL EPProbeAdhocFile(TCKernel *kernel, NSString *docDir,
+                             const char *name, uint64_t *outAddr) {
+    NSString *p = [docDir stringByAppendingPathComponent:
+        [NSString stringWithUTF8String:name]];
+    EPMsgbuf mbOpen = EPMsgbufSnapshot(kernel);
+    errno = 0;
+    int fd = open(p.fileSystemRepresentation, O_RDONLY);
+    int oerr = errno;
+    EPLogMsgbufDelta(kernel, mbOpen,
+        [NSString stringWithFormat:@"ADHOC_OPEN_%s", name]);
+    if (fd < 0) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPADHOC %s open=-1 errno=%d", name, oerr]);
+        return NO;
+    }
+    EPMsgbuf mbMap = EPMsgbufSnapshot(kernel);
+    errno = 0;
+    void *m = mmap(NULL, 0x8000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+    int merr = errno;
+    EPLogMsgbufDelta(kernel, mbMap,
+        [NSString stringWithFormat:@"ADHOC_MMAP_%s", name]);
+    uint32_t magic = 0;
+    if (m != MAP_FAILED) memcpy(&magic, m, 4);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPADHOC %s mmap=%p errno=%d magic=0x%08x",
+        name, m, merr, magic]);
+    if (m != MAP_FAILED && magic == 0xfeedfacf) {
+        *outAddr = (uint64_t)(uintptr_t)m;
+        close(fd);
+        return YES;
+    }
+    if (m != MAP_FAILED) munmap(m, 0x8000);
+    close(fd);
+    return NO;
+}
+
 /* Cross-task executable remap test: remap TweakCoreHook.dylib's __TEXT
  * segment from Hvrizxn into SpringBoard via mach_vm_remap (no file_check_mmap
  * / F_CHECK_LV hook in this path). Requires a task port for Hvrizxn obtained
@@ -4210,30 +4249,38 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
 
     BOOL epAdhocSource = NO;
     {
-        NSString *adhocPath = [NSHomeDirectory()
-            stringByAppendingPathComponent:@"Documents/adhoc_hook.dylib"];
-        int afd = open(adhocPath.fileSystemRepresentation, 0);
-        TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"EPADHOC path=%@ fd=%d", adhocPath, afd]);
-        if (afd >= 0) {
-            EPMsgbuf mbAdhoc = EPMsgbufSnapshot(kernel);
-            errno = 0;
-            void *amap = mmap(NULL, 0x8000, PROT_READ | PROT_EXEC,
-                              MAP_PRIVATE, afd, 0);
-            int aerr = errno;
-            EPLogMsgbufDelta(kernel, mbAdhoc, @"EPADHOC_MMAP");
-            close(afd);
-            uint32_t amagic = 0;
-            if (amap != MAP_FAILED) memcpy(&amagic, amap, 4);
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"EPADHOC mmap=%p errno=%d magic=0x%08x", amap, aerr,
-                amagic]);
-            if (amap != MAP_FAILED && amagic == 0xfeedfacf) {
-                alignedSrc = (uint64_t)(uintptr_t)amap;
+        NSString *docDir = [NSHomeDirectory()
+            stringByAppendingPathComponent:@"Documents"];
+        static const char *const adhocCandidates[] = {
+            "adhoc_v4.dylib", "adhoc_v5.dylib", "adhoc_v3.dylib",
+            "adhoc_v2.dylib", "adhoc_v6.dylib", "adhoc_v9.dylib",
+            "adhoc_v7.dylib", "adhoc_v8.dylib", "adhoc_hook.dylib",
+        };
+        for (size_t ci = 0;
+             ci < sizeof(adhocCandidates) / sizeof(adhocCandidates[0]); ++ci) {
+            uint64_t addr = 0;
+            if (EPProbeAdhocFile(kernel, docDir, adhocCandidates[ci], &addr)) {
+                alignedSrc = addr;
                 mapSize = 0x8000;
                 funcOff = 0x4000;
                 epAdhocSource = YES;
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPADHOC selected=%s addr=0x%llx",
+                    adhocCandidates[ci], (unsigned long long)addr]);
+                break;
             }
+        }
+        /* Control: original CMS-signed dylib (same Team ID as Hvrizxn).
+         * Diagnostic only; never selected as remap source. */
+        uint64_t ctrlAddr = 0;
+        BOOL ctrlOK = EPProbeAdhocFile(kernel, docDir,
+                                       "hook_control.dylib", &ctrlAddr);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPADHOC control cms_mmap=%d", ctrlOK]);
+        if (!epAdhocSource) {
+            TCTweakCoreWatcherLog(@"EPADHOC NONE: no ad-hoc variant mapped RX; aborting before remap");
+            if (error) *error = EPError(58, @"no ad-hoc variant mapped RX");
+            return NO;
         }
     }
 
