@@ -1795,6 +1795,12 @@ typedef struct {
     volatile uint64_t hitSlot;
     volatile uint64_t hitLr;
     volatile uint64_t hitRes;
+    volatile uint64_t hitResAfter;
+    volatile uint64_t hitArgs;
+    volatile uint64_t hitDenyBefore;
+    volatile uint64_t hitDenyAfter;
+    volatile int hitWroteRes;
+    volatile int hitWroteDeny;
 } EPSpawnPatchCtx;
 
 static uint64_t EPSpawnNowMs(void) {
@@ -1853,20 +1859,32 @@ static int EPSpawnScanStack(TCKernel *kernel, EPSpawnPatchCtx *ctx,
                 (void)EPRead(kernel, slot - 0x10, &sx, 8);
                 uint64_t args = EPNormalizePointer(sx);
                 uint64_t zero = 0;
-                BOOL wr = [kernel writeBuffer:slot + 0x20
-                                         input:&zero size:8];
-                if (EPIsKernelPointer(args)) {
+                BOOL wroteRes = [kernel writeBuffer:slot + 0x20
+                                               input:&zero size:8];
+                uint64_t resAfter = 0;
+                (void)EPRead(kernel, slot + 0x20, &resAfter, 8);
+                BOOL wroteDeny = NO;
+                uint32_t denyBefore = 0, denyAfter = 0;
+                BOOL argsOK = EPIsKernelPointer(args);
+                if (argsOK) {
+                    (void)EPRead(kernel, args + 0xa0, &denyBefore, 4);
                     uint32_t z32 = 0;
-                    (void)[kernel writeBuffer:args + 0xa0
-                                         input:&z32 size:4];
+                    wroteDeny = [kernel writeBuffer:args + 0xa0
+                                              input:&z32 size:4];
+                    (void)EPRead(kernel, args + 0xa0, &denyAfter, 4);
                 }
                 ctx->verdictHit++;
                 ctx->hitSlot = slot;
                 ctx->hitLr = v;
                 ctx->hitRes = res;
+                ctx->hitResAfter = resAfter;
+                ctx->hitArgs = args;
+                ctx->hitDenyBefore = denyBefore;
+                ctx->hitDenyAfter = denyAfter;
+                ctx->hitWroteRes = wroteRes ? 1 : 0;
+                ctx->hitWroteDeny = wroteDeny ? 1 : 0;
                 EPSpawnClearLock(kernel, ctx);
                 actions++;
-                (void)wr;
             }
         }
         /* 2) Track the highest active return address into kern_exec; its slot
@@ -2057,11 +2075,15 @@ BOOL TCExecSpawnChildAttachProbe(NSString **summary, NSError **error) {
     EPLogMsgbufDelta(kernel, spawnSnap, @"EPSPAWN_SPAWN");
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"EPSPAWN spawn armed=%d sr=%d errno=%d child=%d verdictHit=%d "
-        @"hitSlot=0x%llx hitLr=0x%llx hitRes=0x%llx "
+        @"hitSlot=0x%llx hitLr=0x%llx hitRes=0x%llx->0x%llx wrRes=%d "
+        @"args=0x%llx deny=0x%x->0x%x wrDeny=%d "
         @"lrFound=%d lrSlot=0x%llx lrLast=0x%llx mapSlot=0x%llx mapPatched=%d",
         armed, sr, sErr, (int)child, ctx.verdictHit,
         (unsigned long long)ctx.hitSlot, (unsigned long long)ctx.hitLr,
-        (unsigned long long)ctx.hitRes, ctx.lrFound,
+        (unsigned long long)ctx.hitRes, (unsigned long long)ctx.hitResAfter,
+        ctx.hitWroteRes, (unsigned long long)ctx.hitArgs,
+        (unsigned)ctx.hitDenyBefore, (unsigned)ctx.hitDenyAfter,
+        ctx.hitWroteDeny, ctx.lrFound,
         (unsigned long long)ctx.lrSlot, (unsigned long long)ctx.lrLast,
         (unsigned long long)ctx.mapSlot, ctx.mapPatched]);
     BOOL sbAllowsOK = NO, sbAllowsBit = NO;
