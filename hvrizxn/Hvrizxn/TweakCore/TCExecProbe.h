@@ -47,6 +47,13 @@ FOUNDATION_EXPORT BOOL TCExecTracerAttachProbe(pid_t tracerPid,
                                                NSString * _Nullable * _Nullable summary,
                                                NSError * _Nullable * _Nullable error);
 
+/* Call ptrace(PT_TRACE_ME) in-process while task->map temporarily aliases
+ * SpringBoard's vm_map; a helper pthread parks the Sandbox system-debug
+ * denial inside the evaluator's reporting lock and zeroes its verdict on our
+ * kernel stack so mac_proc_check_debug returns 0. */
+FOUNDATION_EXPORT BOOL TCExecSelfTraceAttachProbe(NSString * _Nullable * _Nullable summary,
+                                                  NSError * _Nullable * _Nullable error);
+
 /* Kernel pmap leaf/block PTE for a kernel VA. Bit 7 is AP[2] (1 = RO). */
 FOUNDATION_EXPORT BOOL EPKernelLeafInfoPublic(TCKernel *kernel, uint64_t kva,
                                                uint64_t *pteOut);
