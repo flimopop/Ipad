@@ -39,6 +39,14 @@ FOUNDATION_EXPORT BOOL EPReadProcTXMAllows(TCKernel *kernel,
                                             uint64_t procAddress,
                                             uint64_t *allowsOut);
 
+/* Hijacked tracer process calls ptrace(PT_ATTACHEXC, our pid) while our
+ * task->map temporarily points at SpringBoard's vm_map, steering
+ * cs_allow_invalid()'s TXM AllowInvalidCode selector into SpringBoard's
+ * TXM address space. */
+FOUNDATION_EXPORT BOOL TCExecTracerAttachProbe(pid_t tracerPid,
+                                               NSString * _Nullable * _Nullable summary,
+                                               NSError * _Nullable * _Nullable error);
+
 /* Kernel pmap leaf/block PTE for a kernel VA. Bit 7 is AP[2] (1 = RO). */
 FOUNDATION_EXPORT BOOL EPKernelLeafInfoPublic(TCKernel *kernel, uint64_t kva,
                                                uint64_t *pteOut);

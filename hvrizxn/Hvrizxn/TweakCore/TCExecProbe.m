@@ -1374,6 +1374,190 @@ BOOL EPReadProcTXMAllows(TCKernel *kernel, uint64_t procAddress,
     return YES;
 }
 
+/* p_pid is immediately followed by char p_stat (SRUN=2, SSTOP=4). */
+static int EPFindProcStatOffset(TCKernel *kernel, uint64_t proc, pid_t pid) {
+    uint8_t buf[0x500] = {0};
+    if (!EPRead(kernel, proc, buf, sizeof(buf))) return -1;
+    for (int off = 0x20; off + 8 < (int)sizeof(buf); off += 4) {
+        uint32_t v = 0;
+        memcpy(&v, buf + off, 4);
+        if (v != (uint32_t)pid) continue;
+        uint8_t st = buf[off + 4];
+        if (st >= 1 && st <= 5) return off + 4;
+    }
+    return -1;
+}
+
+/*
+ * The process currently hijacked by the Duo general session (tracer) calls
+ * ptrace(PT_ATTACHEXC, our pid). While the kernel runs cs_allow_invalid() on
+ * us, our task->map pointer is temporarily redirected to SpringBoard's
+ * vm_map, so TXM's AllowInvalidCode selector (0x29) is applied to
+ * SpringBoard's TXM address space. AMFI allows the call because our process
+ * carries get-task-allow; the tracer must have SYS_ptrace allowed and its
+ * sandbox must permit system-debug.
+ */
+BOOL TCExecTracerAttachProbe(pid_t tracerPid, NSString **summary,
+                             NSError **error) {
+    TCKernel *kernel = TCKernel.shared;
+    if (!kernel.ready) {
+        if (error) *error = EPError(101, @"KRW is not ready");
+        return NO;
+    }
+    TCProcessInfo *selfInfo = [TCProcess.shared processForPID:getpid()];
+    TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
+    if (!selfInfo.procAddress || !sb.procAddress) {
+        if (error) *error = EPError(102, @"proc lookup failed");
+        return NO;
+    }
+    uint64_t selfProc = selfInfo.procAddress, sbProc = sb.procAddress;
+    uint64_t selfTask = EPTaskForProc(kernel, selfProc, NULL);
+    uint64_t selfMap = selfTask ? EPMapForTask(kernel, selfTask) : 0;
+    uint64_t sbTask = EPTaskForProc(kernel, sbProc, NULL);
+    uint64_t sbMap = sbTask ? EPMapForTask(kernel, sbTask) : 0;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTRACER begin tracer=%d selfProc=0x%llx selfTask=0x%llx selfMap=0x%llx "
+        @"sbProc=0x%llx sbTask=0x%llx sbMap=0x%llx",
+        (int)tracerPid, (unsigned long long)selfProc,
+        (unsigned long long)selfTask, (unsigned long long)selfMap,
+        (unsigned long long)sbProc, (unsigned long long)sbTask,
+        (unsigned long long)sbMap]);
+    if (!selfTask || !selfMap || !sbTask || !sbMap) {
+        if (error) *error = EPError(103, @"task/map resolution failed");
+        return NO;
+    }
+    BOOL lpOK = EPEnsureLPPWait(kernel, selfProc);
+    uint32_t lflagOff = gEPLFlagOffset;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTRACER lflag armed=%d off=0x%x lpOK=%d",
+        lflagOff != 0, lflagOff, lpOK]);
+    if (!lpOK || !lflagOff) {
+        if (error) *error = EPError(104, @"could not arm P_LPPWAIT");
+        return NO;
+    }
+    uint64_t savedPptrRaw = 0;
+    uint32_t savedPpid = 0;
+    (void)EPRead(kernel, selfProc + 0x10, &savedPptrRaw, 8);
+    (void)EPRead(kernel, selfProc + 0x20, &savedPpid, 4);
+    int statOff = EPFindProcStatOffset(kernel, selfProc, getpid());
+    uint8_t savedStat = 0;
+    if (statOff > 0)
+        (void)EPRead(kernel, selfProc + (uint64_t)statOff, &savedStat, 1);
+    uint32_t lfBefore = [kernel read32OrZero:selfProc + lflagOff];
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTRACER pre lflag=0x%x statOff=0x%x stat=%u ppid=%u pptr=0x%llx",
+        lfBefore, statOff, (unsigned)savedStat, (unsigned)savedPpid,
+        (unsigned long long)savedPptrRaw]);
+    if ((lfBefore & EP_P_LTRACED) || !savedStat || statOff <= 0) {
+        if (error) *error = EPError(105, @"unexpected pre state");
+        return NO;
+    }
+    /* Clear P_LNOATTACH/P_LTRACED/P_LSIGEXC: harmless when already clear. */
+    uint32_t lfArm = (lfBefore & ~(EP_P_LNOATTACH | EP_P_LTRACED |
+                                   EP_P_LSIGEXC)) | EP_P_LPPWAIT;
+    if (lfArm != lfBefore)
+        (void)[kernel writeBuffer:selfProc + lflagOff input:&lfArm size:4];
+
+    uint64_t curMap = EPMapForTask(kernel, selfTask);
+    BOOL swapped = (curMap == selfMap);
+    if (swapped) {
+        swapped = [kernel writeBuffer:selfTask + EPTaskMapOffset
+                                input:&sbMap size:8];
+        uint64_t mapBack = 0;
+        (void)EPRead(kernel, selfTask + EPTaskMapOffset, &mapBack, 8);
+        swapped = swapped && mapBack == sbMap;
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTRACER swap cur=0x%llx wantSB=0x%llx ok=%d",
+        (unsigned long long)curMap, (unsigned long long)sbMap, swapped]);
+    if (!swapped) {
+        if (error) *error = EPError(106, @"task->map swap failed");
+        return NO;
+    }
+
+    EPMsgbuf mbPre = EPMsgbufSnapshot(kernel);
+    uint64_t ptraceArgs[8] = {14 /* PT_ATTACHEXC */,
+        (uint64_t)(uint32_t)getpid(), 0, 0, 0, 0, 0, 0};
+    uint64_t ptraceRet = ~0ULL;
+    NSError *ptraceErr = nil;
+    BOOL ptraceOK = krw_duo_general_call_name("ptrace", ptraceArgs,
+                                              &ptraceRet, &ptraceErr);
+    /* Restore our map before any further syscall/logging in this process. */
+    BOOL restored = [kernel writeBuffer:selfTask + EPTaskMapOffset
+                                  input:&selfMap size:8];
+    uint64_t mapAfter = 0;
+    (void)EPRead(kernel, selfTask + EPTaskMapOffset, &mapAfter, 8);
+    restored = restored && mapAfter == selfMap;
+    EPLogMsgbufDelta(kernel, mbPre, @"EPTRACER_PTRACE");
+
+    uint64_t allows = 0;
+    BOOL allowsOK = EPReadProcTXMAllows(kernel, sbProc, &allows);
+    uint32_t lfAfter = [kernel read32OrZero:selfProc + lflagOff];
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTRACER ptrace ok=%d ret=0x%llx err=%@ restored=%d "
+        @"sbAllowsOK=%d sbAllows=0x%llx bit0=%llu selfLflag=0x%x",
+        ptraceOK, (unsigned long long)ptraceRet,
+        ptraceErr.localizedDescription ?: @"none", restored, allowsOK,
+        (unsigned long long)allows, (unsigned long long)(allows & 1),
+        lfAfter]);
+
+    BOOL detached = NO;
+    if ((lfAfter & EP_P_LTRACED) && statOff > 0) {
+        uint8_t stop = 4; /* SSTOP */
+        (void)[kernel writeBuffer:selfProc + (uint64_t)statOff
+                            input:&stop size:1];
+        uint64_t detachArgs[8] = {11 /* PT_DETACH */,
+            (uint64_t)(uint32_t)getpid(), 1, 0, 0, 0, 0, 0};
+        uint64_t detachRet = ~0ULL;
+        NSError *detachErr = nil;
+        BOOL detachOK = krw_duo_general_call_name("ptrace", detachArgs,
+                                                  &detachRet, &detachErr);
+        detached = detachOK && (int32_t)(uint32_t)detachRet == 0;
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTRACER detach callOK=%d ret=0x%llx err=%@ ok=%d",
+            detachOK, (unsigned long long)detachRet,
+            detachErr.localizedDescription ?: @"none", detached]);
+    }
+
+    uint32_t lfNow = [kernel read32OrZero:selfProc + lflagOff];
+    uint32_t lfClear = lfNow & ~(EP_P_LPPWAIT | EP_P_LTRACED |
+                                 EP_P_LSIGEXC);
+    if (lfClear != lfNow)
+        (void)[kernel writeBuffer:selfProc + lflagOff input:&lfClear size:4];
+    uint32_t ppidNow = [kernel read32OrZero:selfProc + 0x20];
+    if (ppidNow != savedPpid) {
+        (void)[kernel writeBuffer:selfProc + 0x20 input:&savedPpid size:4];
+        (void)[kernel writeBuffer:selfProc + 0x10 input:&savedPptrRaw
+                            size:8];
+    }
+    if (statOff > 0) {
+        uint8_t stNow = 0;
+        (void)EPRead(kernel, selfProc + (uint64_t)statOff, &stNow, 1);
+        if (stNow != savedStat)
+            (void)[kernel writeBuffer:selfProc + (uint64_t)statOff
+                                input:&savedStat size:1];
+    }
+    uint32_t lfFinal = [kernel read32OrZero:selfProc + lflagOff];
+    uint32_t ppidFinal = [kernel read32OrZero:selfProc + 0x20];
+    uint8_t stFinal = 0;
+    if (statOff > 0)
+        (void)EPRead(kernel, selfProc + (uint64_t)statOff, &stFinal, 1);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPTRACER cleanup detached=%d lflag=0x%x ppid=%u stat=%u",
+        detached, lfFinal, ppidFinal, (unsigned)stFinal]);
+
+    if (!allowsOK || (allows & 1) == 0) {
+        if (error) *error = EPError(107, [NSString stringWithFormat:
+            @"SpringBoard allowsInvalidCode not set (ptrace=0x%llx allows=0x%llx)",
+            (unsigned long long)ptraceRet, (unsigned long long)allows]);
+        return NO;
+    }
+    if (summary) *summary = [NSString stringWithFormat:
+        @"tracer=%d sbAllows=0x%llx detached=%d",
+        (int)tracerPid, (unsigned long long)allows, detached];
+    return YES;
+}
+
 static void *EPExceptionWaiterThread(void *arg) {
     mach_port_t port = (mach_port_t)(uintptr_t)arg;
     for (int i = 0; i < 200; ++i) {
@@ -4913,7 +5097,8 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             newF = (oldF & ~(uint32_t)(EPFlagProtMask |
                                         EPFlagMaxProtMask)) |
                 (5u << EPFlagProtShift) | (7u << EPFlagMaxProtShift) |
-                EPFlagCSMAssociated | EPFlagResilientCodesign;
+                EPFlagCSMAssociated | EPFlagResilientCodesign |
+                EPFlagXNUUserDebug;
             uint64_t newWord = (oldWord & 0xffffffff00000000ULL) |
                 (uint64_t)newF;
             BOOL wrote = (newWord == oldWord);

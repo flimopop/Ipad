@@ -25,6 +25,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)runPtraceProbeWithProc:(TCProcessInfo *)proc
                       logBlock:(void (^ _Nullable)(NSString *line))logBlock
                          error:(NSError **)error;
+/// Run TCExecTracerAttachProbe with the Duo session hijacking the given tracer
+/// process: ptrace(PT_ATTACHEXC, our pid) runs from the tracer and flips
+/// SpringBoard's TXM allowsInvalidCode via our temporarily redirected map.
+- (BOOL)runTracerAttachProbeWithProc:(TCProcessInfo *)proc
+                            logBlock:(void (^ _Nullable)(NSString *line))logBlock
+                               error:(NSError **)error;
 - (BOOL)respringSpringBoard:(NSError **)error;
 - (BOOL)tcRespring;
 @end

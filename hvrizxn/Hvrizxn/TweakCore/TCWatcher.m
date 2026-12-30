@@ -339,6 +339,64 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 if (afterOK) break;
             }
         }
+        {
+            /* Steer cs_allow_invalid()'s TXM AllowInvalidCode selector into
+             * SpringBoard's address space: a hijacked tracer process calls
+             * ptrace(PT_ATTACHEXC, our pid) while our task->map temporarily
+             * aliases SpringBoard's vm_map. AMFI permits it because our
+             * process has get-task-allow. */
+            TCProcessInfo *sbInfo =
+                [TCProcess.shared processNamed:@"SpringBoard"];
+            uint64_t sbAllows = 0;
+            BOOL sbReady = sbInfo.procAddress &&
+                EPReadProcTXMAllows(k, sbInfo.procAddress, &sbAllows) &&
+                (sbAllows & 1);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TRACERATTACH SpringBoard allows pre=0x%llx bit0=%llu",
+                (unsigned long long)sbAllows,
+                (unsigned long long)(sbAllows & 1)]);
+            for (int round = 1; round <= 2 && !sbReady; ++round) {
+                NSArray<TCProcessInfo *> *tracers =
+                    EPCollectAllMaskTracerCandidates(k);
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"TRACERATTACH round=%d candidates=%lu", round,
+                    (unsigned long)tracers.count]);
+                NSUInteger tried = 0;
+                for (TCProcessInfo *cand in tracers) {
+                    if (tried >= 12) break;
+                    tried++;
+                    if (sbInfo.procAddress &&
+                        EPReadProcTXMAllows(k, sbInfo.procAddress,
+                                            &sbAllows) &&
+                        (sbAllows & 1)) {
+                        sbReady = YES;
+                        break;
+                    }
+                    NSError *taErr = nil;
+                    BOOL taOK = [TCInjector.shared
+                        runTracerAttachProbeWithProc:cand
+                                           logBlock:^(NSString *line) {
+                        TCTweakCoreWatcherLog(line);
+                    } error:&taErr];
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"TRACERATTACH round=%d %@ pid=%d ok=%d err=%@",
+                        round, cand.name, cand.pid, taOK,
+                        taErr.localizedDescription ?: @"none"]);
+                    if (taOK) {
+                        sbReady = YES;
+                        break;
+                    }
+                    usleep(200000);
+                }
+            }
+            sbAllows = 0;
+            if (sbInfo.procAddress)
+                (void)EPReadProcTXMAllows(k, sbInfo.procAddress, &sbAllows);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"TRACERATTACH SpringBoard allows post=0x%llx bit0=%llu ready=%d",
+                (unsigned long long)sbAllows,
+                (unsigned long long)(sbAllows & 1), sbReady]);
+        }
         NSError *hookError = nil;
         BOOL hooked = NO;
         for (int attempt = 1; attempt <= 4; ++attempt) {
