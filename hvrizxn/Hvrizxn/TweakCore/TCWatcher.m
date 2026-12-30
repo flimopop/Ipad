@@ -340,10 +340,14 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             }
         }
         {
-            /* EPSELF (self task->map swap) hangs in the KRW socket write
-             * after the map flips; SpringBoard's self-trace is now done
-             * remotely inside the Duo session in injectDylibAtPath. */
-            TCTweakCoreWatcherLog(@"EPSELF skipped: using SpringBoard remote self-trace");
+            NSError *selfAttachError = nil;
+            NSString *selfAttachSummary = nil;
+            BOOL selfAttachOK = TCExecSelfTraceAttachProbe(&selfAttachSummary,
+                                                           &selfAttachError);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPSELF %@: %@", selfAttachOK ? @"PASS" : @"FAIL",
+                selfAttachOK ? (selfAttachSummary ?: @"") :
+                    (selfAttachError.localizedDescription ?: @"unknown")]);
         }
         NSError *hookError = nil;
         BOOL hooked = NO;
