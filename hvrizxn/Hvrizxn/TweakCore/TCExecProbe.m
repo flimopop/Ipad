@@ -4119,43 +4119,176 @@ static uint64_t EPBypassCredLabel(TCKernel *kernel, uint64_t proc) {
     return EPIsKernelPointer(lab) ? lab : 0;
 }
 
-/* Probe one ad-hoc dylib variant in Documents: log msgbuf around open() and
- * mmap(R|X) so the exact AMFI Library Validation reason lands in watcher.log,
- * and keep the RX mapping alive when the mapping succeeds. */
-static BOOL EPProbeAdhocFile(TCKernel *kernel, NSString *docDir,
-                             const char *name, uint64_t *outAddr) {
-    NSString *p = [docDir stringByAppendingPathComponent:
-        [NSString stringWithUTF8String:name]];
+static uint32_t EPReadBE32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* Read the embedded SuperBlob's first CodeDirectory flags and the CMS slot
+ * (type 0x10000) magic/length straight out of the Mach-O file. */
+static void EPInspectMachOSig(NSString *path, uint32_t *flagsOut,
+                              uint32_t *cmsLenOut, uint32_t *cmsMagicOut) {
+    uint32_t flags = 0xffffffffu, cmsLen = 0, cmsMagic = 0;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd >= 0) {
+        off_t sz = lseek(fd, 0, SEEK_END);
+        if (sz > 32 && sz < 16 * 1024 * 1024) {
+            uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+            if (buf && pread(fd, buf, (size_t)sz, 0) == (ssize_t)sz) {
+                const struct mach_header_64 *mh =
+                    (const struct mach_header_64 *)buf;
+                if (mh->magic == MH_MAGIC_64) {
+                    uint32_t off = sizeof(*mh);
+                    for (uint32_t i = 0; i < mh->ncmds &&
+                         (off_t)off + 8 <= sz; ++i) {
+                        const struct load_command *lc =
+                            (const struct load_command *)(buf + off);
+                        if (lc->cmdsize < 8 ||
+                            (off_t)off + lc->cmdsize > sz) break;
+                        if (lc->cmd == LC_CODE_SIGNATURE &&
+                            lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+                            const struct linkedit_data_command *cs =
+                                (const struct linkedit_data_command *)lc;
+                            if ((off_t)cs->dataoff + 12 <= sz) {
+                                const uint8_t *sb = buf + cs->dataoff;
+                                uint32_t count = EPReadBE32(sb + 8);
+                                for (uint32_t k = 0; k < count &&
+                                     (off_t)cs->dataoff + 12 +
+                                     (off_t)(k + 1) * 8 <= sz; ++k) {
+                                    uint32_t typ = EPReadBE32(sb + 12 + k * 8);
+                                    uint32_t boff = EPReadBE32(sb + 16 + k * 8);
+                                    if ((off_t)cs->dataoff + boff + 8 > sz)
+                                        continue;
+                                    uint32_t bm = EPReadBE32(sb + boff);
+                                    uint32_t bl = EPReadBE32(sb + boff + 4);
+                                    BOOL isCD = (typ == 0 ||
+                                        (typ >= 0x1000 && typ <= 0x1004));
+                                    if (isCD && bm == 0xfade0c02 &&
+                                        (off_t)cs->dataoff + boff + 16 <= sz) {
+                                        if (flags == 0xffffffffu)
+                                            flags = EPReadBE32(sb + boff + 12);
+                                    }
+                                    if (typ == 0x10000) {
+                                        cmsMagic = bm;
+                                        cmsLen = bl;
+                                    }
+                                }
+                            }
+                        }
+                        off += lc->cmdsize;
+                    }
+                }
+            }
+            if (buf) free(buf);
+        }
+        close(fd);
+    }
+    if (flagsOut) *flagsOut = flags;
+    if (cmsLenOut) *cmsLenOut = cmsLen;
+    if (cmsMagicOut) *cmsMagicOut = cmsMagic;
+}
+
+/* Read the msgbuf delta since pre as a printable string (no logging). */
+static NSString *EPMsgbufDeltaText(TCKernel *kernel, EPMsgbuf pre) {
+    EPMsgbuf post = EPMsgbufSnapshot(kernel);
+    uint32_t delta = 0;
+    if (pre.ok && post.ok && pre.size == post.size && pre.size > 0)
+        delta = (post.bufx + post.size - pre.bufx) % post.size;
+    if (delta == 0 || delta > post.size) return @"";
+    uint32_t want = delta > 4096 ? 4096 : delta;
+    uint32_t start = (post.bufx + post.size - want) % post.size;
+    uint8_t *chunk = (uint8_t *)malloc(want);
+    if (!chunk) return @"";
+    NSMutableString *text = [NSMutableString string];
+    if (EPMsgbufReadRing(kernel, &post, start, want, chunk)) {
+        for (uint32_t k = 0; k < want; ++k) {
+            unsigned char c = chunk[k];
+            if (c == '\n') c = '|';
+            else if (c == '\r' || c == '\t') c = ' ';
+            if (c >= 32 && c < 127) [text appendFormat:@"%c", c];
+            else [text appendString:@"."];
+        }
+    }
+    free(chunk);
+    return text;
+}
+
+typedef enum {
+    EPAdhocKindNone = 0,
+    EPAdhocKindRX = 1,       /* ad-hoc mmap R|X succeeded, mapping left alive */
+    EPAdhocKindValidRO = 2,  /* ad-hoc blob accepted, LV blocked RX; R alive */
+    EPAdhocKindMapped = 3,   /* R|X mapped but not selectable (control/non-adhoc) */
+} EPAdhocKind;
+
+/* Probe one candidate file: log signature shape + msgbuf around open/mmap,
+ * select it when it is CS_ADHOC and either maps RX or has a valid cs_blob
+ * (LV refusal with a reason other than "no cdhash") with an R-only mapping
+ * kept alive for the KRW source-entry patch + mach_vm_remap path. */
+static EPAdhocKind EPProbeAdhocPath(TCKernel *kernel, NSString *path,
+                                    NSString *tag, BOOL allowSelect,
+                                    uint64_t *outAddr) {
+    uint32_t sigFlags = 0xffffffffu, cmsLen = 0, cmsMagic = 0;
+    EPInspectMachOSig(path, &sigFlags, &cmsLen, &cmsMagic);
+    BOOL adhocSig = (sigFlags != 0xffffffffu) && (sigFlags & 0x2);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPADHOC %@ sig flags=0x%x adhoc=%d cms=0x%x/%u",
+        tag, sigFlags, adhocSig, cmsMagic, cmsLen]);
     EPMsgbuf mbOpen = EPMsgbufSnapshot(kernel);
     errno = 0;
-    int fd = open(p.fileSystemRepresentation, O_RDONLY);
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
     int oerr = errno;
     EPLogMsgbufDelta(kernel, mbOpen,
-        [NSString stringWithFormat:@"ADHOC_OPEN_%s", name]);
+        [NSString stringWithFormat:@"ADHOC_OPEN_%@", tag]);
     if (fd < 0) {
         TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"EPADHOC %s open=-1 errno=%d", name, oerr]);
-        return NO;
+            @"EPADHOC %@ open=-1 errno=%d", tag, oerr]);
+        return EPAdhocKindNone;
     }
     EPMsgbuf mbMap = EPMsgbufSnapshot(kernel);
     errno = 0;
     void *m = mmap(NULL, 0x8000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
     int merr = errno;
     EPLogMsgbufDelta(kernel, mbMap,
-        [NSString stringWithFormat:@"ADHOC_MMAP_%s", name]);
+        [NSString stringWithFormat:@"ADHOC_MMAP_%@", tag]);
+    NSString *dt = EPMsgbufDeltaText(kernel, mbMap);
+    BOOL noCdhash = [dt rangeOfString:@"no cdhash"].location != NSNotFound;
     uint32_t magic = 0;
     if (m != MAP_FAILED) memcpy(&magic, m, 4);
     TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"EPADHOC %s mmap=%p errno=%d magic=0x%08x",
-        name, m, merr, magic]);
+        @"EPADHOC %@ mmap=%p errno=%d magic=0x%08x noCdhash=%d",
+        tag, m, merr, magic, noCdhash]);
     if (m != MAP_FAILED && magic == 0xfeedfacf) {
-        *outAddr = (uint64_t)(uintptr_t)m;
+        if (allowSelect && adhocSig) {
+            *outAddr = (uint64_t)(uintptr_t)m;
+            close(fd);
+            return EPAdhocKindRX;
+        }
+        munmap(m, 0x8000);
         close(fd);
-        return YES;
+        return EPAdhocKindMapped;
     }
     if (m != MAP_FAILED) munmap(m, 0x8000);
+    if (!(allowSelect && adhocSig && !noCdhash)) {
+        close(fd);
+        return EPAdhocKindNone;
+    }
+    /* RX was blocked by Library Validation but the file has a cdhash (blob
+     * accepted): retry R-only and keep it for KRW entry patch + remap. */
+    errno = 0;
+    void *rm = mmap(NULL, 0x8000, PROT_READ, MAP_PRIVATE, fd, 0);
+    int rerr = errno;
     close(fd);
-    return NO;
+    uint32_t rmagic = 0;
+    if (rm != MAP_FAILED) memcpy(&rmagic, rm, 4);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPADHOC %@ mmapR=%p errno=%d magic=0x%08x",
+        tag, rm, rerr, rmagic]);
+    if (rm != MAP_FAILED && rmagic == 0xfeedfacf) {
+        *outAddr = (uint64_t)(uintptr_t)rm;
+        return EPAdhocKindValidRO;
+    }
+    if (rm != MAP_FAILED) munmap(rm, 0x8000);
+    return EPAdhocKindNone;
 }
 
 /* Cross-task executable remap test: remap TweakCoreHook.dylib's __TEXT
@@ -4248,38 +4381,104 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
     }
 
     BOOL epAdhocSource = NO;
+    BOOL epAdhocReadOnly = NO;
     {
-        NSString *docDir = [NSHomeDirectory()
-            stringByAppendingPathComponent:@"Documents"];
-        static const char *const adhocCandidates[] = {
-            "adhoc_v4.dylib", "adhoc_v5.dylib", "adhoc_v3.dylib",
-            "adhoc_v2.dylib", "adhoc_v6.dylib", "adhoc_v9.dylib",
-            "adhoc_v7.dylib", "adhoc_v8.dylib", "adhoc_hook.dylib",
-        };
-        for (size_t ci = 0;
-             ci < sizeof(adhocCandidates) / sizeof(adhocCandidates[0]); ++ci) {
+        NSString *resDir = NSBundle.mainBundle.resourcePath;
+        /* Control: the bundle's own CMS-signed shim (same Team ID as Hvrizxn).
+         * Confirms mappings from the bundle path are accepted; never selected. */
+        uint64_t ctrlAddr = 0;
+        EPAdhocKind ctrlK = EPProbeAdhocPath(kernel,
+            [resDir stringByAppendingPathComponent:@"TweakCoreShims/TweakCoreHook.dylib"],
+            @"bundle_ctrl", NO, &ctrlAddr);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPADHOC bundle_ctrl result=%ld", (long)ctrlK]);
+
+        NSArray<NSString *> *resNames = @[
+            @"adhoc_b2.dat", @"adhoc_b4.dat",
+            @"adhoc_b2.dylib", @"adhoc_b4.dylib",
+        ];
+        for (NSString *nm in resNames) {
+            NSString *p = [resDir stringByAppendingPathComponent:nm];
+            if (![[NSFileManager defaultManager] fileExistsAtPath:p]) {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPADHOC res %@ missing", nm]);
+                continue;
+            }
             uint64_t addr = 0;
-            if (EPProbeAdhocFile(kernel, docDir, adhocCandidates[ci], &addr)) {
+            EPAdhocKind k = EPProbeAdhocPath(kernel, p, nm, YES, &addr);
+            if (k == EPAdhocKindRX || k == EPAdhocKindValidRO) {
                 alignedSrc = addr;
                 mapSize = 0x8000;
                 funcOff = 0x4000;
                 epAdhocSource = YES;
+                epAdhocReadOnly = (k == EPAdhocKindValidRO);
                 TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"EPADHOC selected=%s addr=0x%llx",
-                    adhocCandidates[ci], (unsigned long long)addr]);
+                    @"EPADHOC selected_bundle=%@ kind=%ld addr=0x%llx",
+                    nm, (long)k, (unsigned long long)addr]);
                 break;
             }
         }
-        /* Control: original CMS-signed dylib (same Team ID as Hvrizxn).
-         * Diagnostic only; never selected as remap source. */
-        uint64_t ctrlAddr = 0;
-        BOOL ctrlOK = EPProbeAdhocFile(kernel, docDir,
-                                       "hook_control.dylib", &ctrlAddr);
-        TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"EPADHOC control cms_mmap=%d", ctrlOK]);
         if (!epAdhocSource) {
-            TCTweakCoreWatcherLog(@"EPADHOC NONE: no ad-hoc variant mapped RX; aborting before remap");
-            if (error) *error = EPError(58, @"no ad-hoc variant mapped RX");
+            /* Try writing a fresh ad-hoc dylib into the app bundle at runtime
+             * (fresh pid-tagged name avoids cached vnode state). */
+            NSString *docDir = [NSHomeDirectory()
+                stringByAppendingPathComponent:@"Documents"];
+            NSArray<NSString *> *writeDirs = @[
+                resDir,
+                [resDir stringByAppendingPathComponent:@"TweakCoreShims"],
+            ];
+            NSArray<NSString *> *srcNames = @[
+                @"adhoc_v2.dylib", @"adhoc_v4.dylib",
+            ];
+            for (NSString *dstDir in writeDirs) {
+                for (NSString *srcName in srcNames) {
+                    NSString *src = [docDir stringByAppendingPathComponent:srcName];
+                    NSData *data = [NSData dataWithContentsOfFile:src];
+                    if (!data.length) continue;
+                    NSString *dst = [dstDir stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"adhoc_live_%d_%@",
+                         (int)getpid(), srcName]];
+                    EPMsgbuf mbW = EPMsgbufSnapshot(kernel);
+                    errno = 0;
+                    int wfd = open(dst.fileSystemRepresentation,
+                        O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    int werr = errno;
+                    BOOL wok = NO;
+                    if (wfd >= 0) {
+                        wok = write(wfd, data.bytes, data.length) ==
+                              (ssize_t)data.length;
+                        close(wfd);
+                    }
+                    EPLogMsgbufDelta(kernel, mbW,
+                        [NSString stringWithFormat:@"ADHOC_BWRITE_%@", srcName]);
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"EPADHOC bwrite src=%@ dst=%@ openErr=%d wok=%d",
+                        srcName, dst, werr, wok]);
+                    if (wfd >= 0 && wok) {
+                        uint64_t addr = 0;
+                        NSString *tag = [NSString stringWithFormat:
+                            @"live_%@", srcName];
+                        EPAdhocKind k = EPProbeAdhocPath(kernel, dst, tag,
+                                                         YES, &addr);
+                        if (k == EPAdhocKindRX || k == EPAdhocKindValidRO) {
+                            alignedSrc = addr;
+                            mapSize = 0x8000;
+                            funcOff = 0x4000;
+                            epAdhocSource = YES;
+                            epAdhocReadOnly = (k == EPAdhocKindValidRO);
+                            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                                @"EPADHOC selected_live=%@ kind=%ld addr=0x%llx",
+                                dst, (long)k, (unsigned long long)addr]);
+                            break;
+                        }
+                    }
+                }
+                if (epAdhocSource) break;
+            }
+        }
+        if (!epAdhocSource) {
+            TCTweakCoreWatcherLog(@"EPADHOC NONE: no bundle ad-hoc candidate usable; aborting before remap");
+            if (error) *error = EPError(58, @"no bundle ad-hoc candidate usable");
             return NO;
         }
     }
@@ -4597,6 +4796,56 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             @"task_for_pid(%d) failed ret=0x%x", (int)selfPid, tfpCode]);
         return NO;
     }
+    if (epAdhocSource && epAdhocReadOnly) {
+        /* mmap(R|X) was blocked by Library Validation, so the file is mapped
+         * R-only here. mach_vm_remap takes the target protections from the
+         * source vm_map_entry; bump our own entry to RX/RWX via KRW so the
+         * target entry requests executable association from TXM. */
+        TCProcessInfo *selfInfo = [[TCProcess shared] processForPID:getpid()];
+        uint64_t selfTask = selfInfo && selfInfo.procAddress ?
+            EPTaskForProc(kernel, selfInfo.procAddress, NULL) : 0;
+        uint64_t selfMap = selfTask ? EPMapForTask(kernel, selfTask) : 0;
+        uint64_t sEntry = 0;
+        uint32_t sFlags = 0, sScan = 0;
+        BOOL sFound = selfMap && EPFindEntry(kernel, selfMap, alignedSrc,
+                                             &sEntry, &sFlags, &sScan);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPADHOC srcpatch selfProc=0x%llx map=0x%llx found=%d entry=0x%llx flags=0x%x scan=%u",
+            (unsigned long long)(selfInfo ? selfInfo.procAddress : 0),
+            (unsigned long long)selfMap, sFound,
+            (unsigned long long)sEntry, sFlags, sScan]);
+        if (!sFound) {
+            if (error) *error = EPError(61, @"source map entry not found");
+            return NO;
+        }
+        uint64_t oldWord = 0;
+        (void)EPRead(kernel, sEntry + EPEntryFlagsOffset, &oldWord, 8);
+        uint32_t oldF = (uint32_t)oldWord;
+        uint32_t newF = (oldF & ~(uint32_t)(EPFlagProtMask |
+                                            EPFlagMaxProtMask)) |
+            (5u << EPFlagProtShift) | (7u << EPFlagMaxProtShift);
+        uint64_t newWord = (oldWord & 0xffffffff00000000ULL) | (uint64_t)newF;
+        BOOL wrote = NO;
+        if (newWord != oldWord) {
+            if (newWord > oldWord) {
+                wrote = [kernel kmax64:sEntry + EPEntryFlagsOffset value:newWord];
+            } else {
+                wrote = [kernel write64:sEntry + EPEntryFlagsOffset
+                                  value:newWord observed:NO];
+            }
+        } else {
+            wrote = YES;
+        }
+        uint64_t back = 0;
+        (void)EPRead(kernel, sEntry + EPEntryFlagsOffset, &back, 8);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPADHOC srcpatch entry=0x%llx ok=%d old=0x%x new=0x%x back=0x%x",
+            (unsigned long long)sEntry, wrote, oldF, newF, (uint32_t)back]);
+        if (!wrote) {
+            if (error) *error = EPError(60, @"source entry patch failed");
+            return NO;
+        }
+    }
     /* scratch+0x10 = target address (0), +0x18 = cur_prot RX,
      * +0x1c = max_prot RX. */
     uint64_t remapIn[2] = {0, 0x0000000500000005ULL};
@@ -4642,6 +4891,20 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
         TCTweakCoreWatcherLog([NSString stringWithFormat:
             @"EPREMAP entry=0x%llx scanned=%u %@",
             (unsigned long long)entry, scanned, EPDescribeFlags(flags)]);
+        if (epAdhocSource) {
+            uint32_t rp = (flags & EPFlagProtMask) >> EPFlagProtShift;
+            BOOL assocOK = remapOK && remapCode == 0 &&
+                (flags & EPFlagCSMAssociated) &&
+                (rp & VM_PROT_EXECUTE);
+            if (!assocOK) {
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPADHOC remap association failed: remapRet=0x%x flags=0x%x prot=0x%x csm=%d; abort before call",
+                    remapCode, flags, rp,
+                    (flags & EPFlagCSMAssociated) ? 1 : 0]);
+                if (error) *error = EPError(59, @"ad-hoc remap association failed");
+                return NO;
+            }
+        }
         uint32_t oldF = 0, newF = 0;
         patched = EPPatchEntryFlags(kernel, entry, &oldF, &newF);
         uint64_t back = 0;
