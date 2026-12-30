@@ -341,6 +341,12 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         }
         {
             TCTweakCoreWatcherLog(@"EPSELF disabled: task->map is address-diversified ptrauth (autda modifier 0x5ef8|task+0x28)");
+            TCProcessInfo *selfEntInfo = [TCProcess.shared processForPID:getpid()];
+            TCProcessInfo *sbEntInfo = [TCProcess.shared processNamed:@"SpringBoard"];
+            if (selfEntInfo.procAddress)
+                TCExecDumpProcEntitlements(k, selfEntInfo.procAddress, @"self");
+            if (sbEntInfo.procAddress)
+                TCExecDumpProcEntitlements(k, sbEntInfo.procAddress, @"SpringBoard");
         }
         NSError *hookError = nil;
         BOOL hooked = NO;

@@ -39,6 +39,12 @@ FOUNDATION_EXPORT BOOL EPReadProcTXMAllows(TCKernel *kernel,
                                             uint64_t procAddress,
                                             uint64_t *allowsOut);
 
+/* Read proc->cred->label OSEntitlements state/blob and log which key
+ * entitlements (get-task-allow, task_for_pid-allow, ...) are present. */
+FOUNDATION_EXPORT void TCExecDumpProcEntitlements(TCKernel *kernel,
+                                                  uint64_t procAddress,
+                                                  NSString *tag);
+
 /* Hijacked tracer process calls ptrace(PT_ATTACHEXC, our pid) while our
  * task->map temporarily points at SpringBoard's vm_map, steering
  * cs_allow_invalid()'s TXM AllowInvalidCode selector into SpringBoard's

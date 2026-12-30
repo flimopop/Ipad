@@ -3888,6 +3888,78 @@ BOOL TCExecSpringBoardJITProbe(NSString **summary, NSError **error) {
     return YES;
 }
 
+void TCExecDumpProcEntitlements(TCKernel *kernel, uint64_t proc,
+                                   NSString *tag) {
+    if (!kernel.ready || !proc) return;
+    uint64_t procRO = 0, cred = 0, crLabel = 0, ent = 0;
+    if (!EPRead(kernel, proc + 0x18, &procRO, 8)) return;
+    procRO = EPNormalizePointer(procRO);
+    if (!EPRead(kernel, procRO + 0x30, &cred, 8)) return;
+    cred = EPNormalizePointer(cred);
+    if (!EPRead(kernel, cred + 0x78, &crLabel, 8)) return;
+    crLabel = EPNormalizePointer(crLabel);
+    if (!EPRead(kernel, crLabel + 8, &ent, 8)) return;
+    ent = EPNormalizePointer(ent);
+    if (!EPIsKernelPointer(ent)) return;
+    uint64_t q[4] = {0};
+    if (!EPRead(kernel, ent, q, sizeof(q))) return;
+    uint64_t state = EPNormalizePointer(q[2]);
+    if (!EPIsKernelPointer(state)) return;
+    uint8_t st[0x80] = {0};
+    if (!EPRead(kernel, state, st, sizeof(st))) return;
+    uint64_t w[8] = {0};
+    memcpy(w, st + 0x08, sizeof(w));
+    uint64_t blob = EPNormalizePointer(w[5]);
+    uint64_t blobEnd = EPNormalizePointer(w[6]);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"ENTDUMP %@ proc=0x%llx ro=0x%llx cred=0x%llx label=0x%llx "
+        @"ent=0x%llx state=0x%llx blob=0x%llx end=0x%llx",
+        tag, (unsigned long long)proc, (unsigned long long)procRO,
+        (unsigned long long)cred, (unsigned long long)crLabel,
+        (unsigned long long)ent, (unsigned long long)state,
+        (unsigned long long)blob, (unsigned long long)blobEnd]);
+    if (!EPIsKernelPointer(blob) || blobEnd <= blob ||
+        blobEnd - blob > 0x40000ULL) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"ENTDUMP %@ blob range invalid", tag]);
+        return;
+    }
+    size_t len = (size_t)(blobEnd - blob);
+    const uint8_t *buf = malloc(len);
+    if (!buf) return;
+    BOOL ok = YES;
+    for (size_t off = 0; off < len; off += 0x1000) {
+        size_t chunk = len - off > 0x1000 ? 0x1000 : len - off;
+        if (!EPRead(kernel, blob + off, (void *)(buf + off), chunk)) {
+            ok = NO;
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"ENTDUMP %@ read failed at +0x%zx", tag, off]);
+            break;
+        }
+    }
+    if (ok) {
+        const char *keys[] = {
+            "get-task-allow", "task_for_pid-allow",
+            "com.apple.system-task-ports", "dynamic-codesigning",
+            "research.com.apple.license-to-operate", "platform-application",
+            "com.apple.private.security.no-sandbox"
+        };
+        NSMutableString *found = [NSMutableString string];
+        for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k) {
+            size_t klen = strlen(keys[k]);
+            BOOL hit = NO;
+            for (size_t i = 0; i + klen <= len; ++i) {
+                if (memcmp(buf + i, keys[k], klen) == 0) { hit = YES; break; }
+            }
+            if (hit) [found appendFormat:@"%s ", keys[k]];
+        }
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"ENTDUMP %@ blobLen=0x%zx ok=%d found=[%@]", tag, len, ok,
+            found]);
+    }
+    free(buf);
+}
+
 /* Cross-process user-memory read probe: walk the target task's vm_map and
  * translate executable/writable entries through its pmap + physmap alias.
  * Safe: only kernel reads of validated KVA and physmap aliases. */
