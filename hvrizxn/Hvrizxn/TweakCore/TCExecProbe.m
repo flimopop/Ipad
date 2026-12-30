@@ -3802,6 +3802,92 @@ BOOL TCExecSpringBoardSelfTraceProbe(NSString **summary, NSError **error) {
     return YES;
 }
 
+static void EPJitDumpTXM(TCKernel *kernel, uint64_t pmap, const char *tag,
+                         uint64_t *wordsOut, int count) {
+    uint64_t txmRaw = 0;
+    if (!EPRead(kernel, pmap + 0x88, &txmRaw, 8)) return;
+    uint64_t txm = EPNormalizePointer(txmRaw);
+    if (!EPIsValidKernelVA(txm)) {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPJIT %s txm invalid raw=0x%llx", tag,
+            (unsigned long long)txmRaw]);
+        return;
+    }
+    NSMutableString *sb = [NSMutableString string];
+    for (int i = 0; i < count; ++i) {
+        uint64_t v = 0;
+        (void)EPRead(kernel, txm + (uint64_t)i * 8, &v, 8);
+        if (wordsOut) wordsOut[i] = v;
+        [sb appendFormat:@"%02x:%016llx ", i * 8, (unsigned long long)v];
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPJIT %s txm=0x%llx %@", tag, (unsigned long long)txm, sb]);
+}
+
+BOOL TCExecSpringBoardJITProbe(NSString **summary, NSError **error) {
+    TCKernel *kernel = TCKernel.shared;
+    if (!kernel.ready) {
+        if (error) *error = EPError(240, @"KRW is not ready");
+        return NO;
+    }
+    TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
+    if (!sb || !sb.procAddress) {
+        if (error) *error = EPError(241, @"SpringBoard not found");
+        return NO;
+    }
+    uint64_t sbTask = EPTaskForProc(kernel, sb.procAddress, NULL);
+    uint64_t sbMap = sbTask ? EPMapForTask(kernel, sbTask) : 0;
+    uint64_t pmapRaw = 0, pmap = 0;
+    if (sbMap) (void)EPRead(kernel, sbMap + 0x58, &pmapRaw, 8);
+    pmap = EPNormalizePointer(pmapRaw);
+    if (!EPIsValidKernelVA(pmap)) {
+        if (error) *error = EPError(242, @"SpringBoard pmap unavailable");
+        return NO;
+    }
+    uint64_t before[16] = {0}, after[16] = {0};
+    EPJitDumpTXM(kernel, pmap, "before", before, 16);
+
+    uint64_t zeroArgs[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint64_t errPtr = 0;
+    NSError *e = nil;
+    BOOL errSym = krw_duo_general_call_name("__error", zeroArgs, &errPtr, &e);
+    int zeroErrno = 0;
+    if (errSym && errPtr) {
+        (void)krw_duo_general_write(errPtr, &zeroErrno, sizeof(zeroErrno), &e);
+    }
+    uint64_t jitArgs[8] = {0, 0x4000, 7 /* RWX */, 0x1802 /* PRIVATE|ANON|JIT */,
+        (uint64_t)-1, 0, 0, 0};
+    uint64_t jitRet = 0;
+    NSError *jitErr = nil;
+    EPMsgbuf snap = EPMsgbufSnapshot(kernel);
+    BOOL jitOK = krw_duo_general_call_name("mmap", jitArgs, &jitRet, &jitErr);
+    EPLogMsgbufDelta(kernel, snap, @"EPJIT_MMAP");
+    int remoteErrno = -999;
+    if (errSym && errPtr) {
+        (void)krw_duo_general_read(errPtr, &remoteErrno,
+                                   sizeof(remoteErrno), &e);
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPJIT mmap MAP_JIT callOK=%d ret=0x%llx errno=%d errSym=%d "
+        @"errPtr=0x%llx err=%@",
+        jitOK, (unsigned long long)jitRet, remoteErrno, errSym,
+        (unsigned long long)errPtr,
+        (jitErr ? jitErr.localizedDescription : @"none")]);
+    EPJitDumpTXM(kernel, pmap, "after", after, 16);
+    for (int i = 0; i < 16; ++i) {
+        if (before[i] != after[i]) {
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPJIT txm diff +0x%x: 0x%llx -> 0x%llx", i * 8,
+                (unsigned long long)before[i],
+                (unsigned long long)after[i]]);
+        }
+    }
+    if (summary) *summary = [NSString stringWithFormat:
+        @"mmapJIT ok=%d ret=0x%llx errno=%d",
+        jitOK, (unsigned long long)jitRet, remoteErrno];
+    return YES;
+}
+
 /* Cross-process user-memory read probe: walk the target task's vm_map and
  * translate executable/writable entries through its pmap + physmap alias.
  * Safe: only kernel reads of validated KVA and physmap aliases. */
@@ -5590,11 +5676,14 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             uint64_t oldWord = 0;
             (void)EPRead(kernel, entry + EPEntryFlagsOffset, &oldWord, 8);
             oldF = (uint32_t)oldWord;
-            newF = (oldF & ~(uint32_t)(EPFlagProtMask |
-                                        EPFlagMaxProtMask)) |
-                (5u << EPFlagProtShift) | (7u << EPFlagMaxProtShift) |
-                EPFlagCSMAssociated | EPFlagResilientCodesign |
-                EPFlagXNUUserDebug;
+            /* JIT attempt: RWX protections select SPTM XNU_USER_JIT frame
+             * type (XPRR_USER_JIT_PERM); used_for_jit gives cs_bypass. */
+            newF = (oldF & ~(uint32_t)(EPFlagProtMask | EPFlagMaxProtMask |
+                                       EPFlagCSMAssociated |
+                                       EPFlagResilientCodesign |
+                                       EPFlagXNUUserDebug)) |
+                (7u << EPFlagProtShift) | (7u << EPFlagMaxProtShift) |
+                0x00040000u /* used_for_jit */;
             uint64_t newWord = (oldWord & 0xffffffff00000000ULL) |
                 (uint64_t)newF;
             BOOL wrote = (newWord == oldWord);
@@ -5669,6 +5758,14 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             uint32_t newF = oldF;
             newF = (newF & ~(uint32_t)(EPFlagProtMask | EPFlagMaxProtMask)) |
                 (5u << EPFlagProtShift) | (7u << EPFlagMaxProtShift);
+            if (epAnonDebug) {
+                newF = (oldF & ~(uint32_t)(EPFlagProtMask | EPFlagMaxProtMask |
+                                           EPFlagCSMAssociated |
+                                           EPFlagResilientCodesign |
+                                           EPFlagXNUUserDebug)) |
+                    (7u << EPFlagProtShift) | (7u << EPFlagMaxProtShift) |
+                    0x00040000u /* used_for_jit */;
+            }
             if (!epAnonDebug) {
                 newF &= ~(uint32_t)(EPFlagResilientCodesign |
                     EPFlagXNUUserDebug);

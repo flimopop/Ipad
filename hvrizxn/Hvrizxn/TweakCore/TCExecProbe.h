@@ -61,6 +61,12 @@ FOUNDATION_EXPORT BOOL TCExecSelfTraceAttachProbe(NSString * _Nullable * _Nullab
 FOUNDATION_EXPORT BOOL TCExecSpringBoardSelfTraceProbe(NSString * _Nullable * _Nullable summary,
                                                        NSError * _Nullable * _Nullable error);
 
+/* Try mmap(MAP_JIT) remotely inside SpringBoard (active Duo session) and
+ * dump SpringBoard pmap TXM address-space words before/after to see whether
+ * TXM AllowJITRegion state changes even when AMFI later denies the mapping. */
+FOUNDATION_EXPORT BOOL TCExecSpringBoardJITProbe(NSString * _Nullable * _Nullable summary,
+                                                 NSError * _Nullable * _Nullable error);
+
 /* Kernel pmap leaf/block PTE for a kernel VA. Bit 7 is AP[2] (1 = RO). */
 FOUNDATION_EXPORT BOOL EPKernelLeafInfoPublic(TCKernel *kernel, uint64_t kva,
                                                uint64_t *pteOut);

@@ -348,6 +348,15 @@ static void TCDumpProcOSE(TCKernel *kernel, uint64_t proc, NSString *tag,
     }
 
     BOOL ok = NO;
+    if ([proc.name isEqualToString:@"SpringBoard"]) {
+        NSString *jitSummary = nil;
+        NSError *jitError = nil;
+        BOOL jitProbeOK = TCExecSpringBoardJITProbe(&jitSummary, &jitError);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPJITPROBE %@: %@", jitProbeOK ? @"PASS" : @"FAIL",
+            jitProbeOK ? (jitSummary ?: @"") :
+                (jitError.localizedDescription ?: @"unknown")]);
+    }
     {
         NSString *remapSummary = nil;
         NSError *remapError = nil;

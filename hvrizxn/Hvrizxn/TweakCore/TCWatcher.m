@@ -340,14 +340,7 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             }
         }
         {
-            NSError *selfAttachError = nil;
-            NSString *selfAttachSummary = nil;
-            BOOL selfAttachOK = TCExecSelfTraceAttachProbe(&selfAttachSummary,
-                                                           &selfAttachError);
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"EPSELF %@: %@", selfAttachOK ? @"PASS" : @"FAIL",
-                selfAttachOK ? (selfAttachSummary ?: @"") :
-                    (selfAttachError.localizedDescription ?: @"unknown")]);
+            TCTweakCoreWatcherLog(@"EPSELF disabled: task->map is address-diversified ptrauth (autda modifier 0x5ef8|task+0x28)");
         }
         NSError *hookError = nil;
         BOOL hooked = NO;
