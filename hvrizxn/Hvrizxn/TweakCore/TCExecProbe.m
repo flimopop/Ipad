@@ -1824,6 +1824,8 @@ static BOOL EPSpawnClearLock(TCKernel *kernel, EPSpawnPatchCtx *ctx) {
     return w;
 }
 
+static BOOL EPSpawnIsSandboxCand(uint64_t v, uint64_t slide);
+
 static int EPSpawnScanStack(TCKernel *kernel, EPSpawnPatchCtx *ctx,
                             uint8_t *buf) {
     uint64_t ksRaw = 0;
