@@ -1769,7 +1769,7 @@ static void *EPSelfStackHelper(void *arg) {
     return NULL;
 }
 
-﻿#include <time.h>
+#include <time.h>
 
 typedef struct {
     uint64_t targetThread;
