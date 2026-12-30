@@ -1563,14 +1563,16 @@ BOOL TCExecTracerAttachProbe(pid_t tracerPid, NSString **summary,
 static int gEPTraceFd = -1;
 static void EPTraceOpen(void) {
     if (gEPTraceFd >= 0) return;
-    NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(
-        NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *docs = dirs.firstObject;
-    if (!docs) return;
-    NSString *path = [docs stringByAppendingPathComponent:
-        @"TweakCore/Logs/eps_trace.txt"];
+    NSString *dir = [TCVirtualFS.shared.rootPath
+        stringByAppendingPathComponent:@"Logs"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *path = [dir stringByAppendingPathComponent:@"eps_trace.txt"];
     gEPTraceFd = open(path.fileSystemRepresentation,
                       O_WRONLY | O_CREAT | O_APPEND, 0644);
+    int e = errno;
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE open fd=%d errno=%d path=%@", gEPTraceFd, e, path]);
 }
 static void EPTrace(const char *fmt, ...) {
     if (gEPTraceFd < 0) return;
@@ -1622,10 +1624,12 @@ static void *EPSelfStackHelper(void *arg) {
         0xfffffe000a86fdf4ULL + ctx->slide
     };
     uint8_t *buf = malloc(0x4000);
-    EPTrace("helper start buf=%d\n", buf != NULL);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE helper start buf=%d", buf != NULL]);
     ctx->ready = 1;
     while (!ctx->go && !ctx->finished) usleep(1000);
-    EPTrace("helper go finished=%d\n", ctx->finished);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE helper go finished=%d", ctx->finished]);
     BOOL patched = NO;
     unsigned attempts = 0;
     if (buf && !ctx->finished) {
@@ -1671,14 +1675,16 @@ static void *EPSelfStackHelper(void *arg) {
                 break;
             }
             if (!slot) {
-                if ((attempt & 0x3f) == 0)
-                    EPTrace("helper scan attempt=%u ksp=0x%llx nohit\n",
-                            attempts, (unsigned long long)ksp);
+                if ((attempt & 0x1f) == 0)
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"EPSTRACE helper scan attempt=%u ksp=0x%llx nohit",
+                        attempts, (unsigned long long)ksp]);
                 continue;
             }
-            EPTrace("helper slot attempt=%u which=%d ksp=0x%llx slot=0x%llx\n",
-                    attempts, which, (unsigned long long)ksp,
-                    (unsigned long long)slot);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPSTRACE helper slot attempt=%u which=%d ksp=0x%llx "
+                @"slot=0x%llx", attempts, which,
+                (unsigned long long)ksp, (unsigned long long)slot]);
             uint64_t lr1 = 0, lr2 = 0, kspRaw2 = 0;
             (void)EPRead(kernel, slot, &lr1, 8);
             usleep(8000);
@@ -1710,13 +1716,14 @@ static void *EPSelfStackHelper(void *arg) {
             }
             patched = YES;
             ctx->patched = 1;
-            EPTrace("helper HIT idx=%d res=0x%llx->0x%llx args=0x%llx deny=0x%llx->0x%llx wr=%d/%d\n",
-                    which, (unsigned long long)resBefore,
-                    (unsigned long long)resAfter,
-                    (unsigned long long)argsPtr,
-                    (unsigned long long)denyBefore,
-                    (unsigned long long)denyAfter,
-                    wroteRes, wroteDeny);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPSTRACE helper HIT idx=%d res=0x%llx->0x%llx "
+                @"args=0x%llx deny=0x%llx->0x%llx wr=%d/%d",
+                which, (unsigned long long)resBefore,
+                (unsigned long long)resAfter,
+                (unsigned long long)argsPtr,
+                (unsigned long long)denyBefore,
+                (unsigned long long)denyAfter, wroteRes, wroteDeny]);
             ctx->hitWhich = which;
             ctx->hitLrRaw = lrRaw;
             ctx->hitSlot = slot;
@@ -1732,16 +1739,21 @@ static void *EPSelfStackHelper(void *arg) {
     }
     if (buf) free(buf);
     ctx->attempts = attempts;
-    EPTrace("helper unlock-begin patched=%d attempts=%u\n", patched,
-            attempts);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE helper unlock-begin patched=%d attempts=%u",
+        patched, attempts]);
     /* Release the reporting lock so our parked syscall can continue. */
     {
         uint64_t zero = 0;
-        (void)[kernel writeBuffer:ctx->msgAddr input:&zero size:8];
+        BOOL zmsg = [kernel writeBuffer:ctx->msgAddr input:&zero size:8];
         uint32_t lw = [kernel read32OrZero:ctx->lockAddr + 8];
         uint32_t cleared = lw & ~0x10000u;
-        (void)[kernel writeBuffer:ctx->lockAddr + 8 input:&cleared size:4];
-        EPTrace("helper unlock-done lw=0x%x cleared=0x%x\n", lw, cleared);
+        BOOL wl = [kernel writeBuffer:ctx->lockAddr + 8 input:&cleared
+                                  size:4];
+        uint32_t back = [kernel read32OrZero:ctx->lockAddr + 8];
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPSTRACE helper unlock-done zmsg=%d wl=%d lw=0x%x "
+            @"cleared=0x%x back=0x%x", zmsg, wl, lw, cleared, back]);
     }
     return NULL;
 }
@@ -1828,6 +1840,7 @@ BOOL TCExecSelfTraceAttachProbe(NSString **summary, NSError **error) {
      * thread->map is our own address space. */
     EPTraceOpen();
     EPTrace("main begin fd=%d\n", gEPTraceFd);
+    TCTweakCoreWatcherLog(@"EPSTRACE main helper-create");
     EPSelfStackCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.targetThread = myThr;
@@ -1841,8 +1854,12 @@ BOOL TCExecSelfTraceAttachProbe(NSString **summary, NSError **error) {
         return NO;
     }
     EPTrace("main helper created pr=%d\n", pr);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE main helper created pr=%d", pr]);
     for (int i = 0; i < 2000 && !ctx.ready; ++i) usleep(1000);
     EPTrace("main helper ready=%d\n", ctx.ready);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE main helper ready=%d", ctx.ready]);
     if (!ctx.ready) {
         ctx.finished = 1;
         pthread_join(helper, NULL);
@@ -1857,6 +1874,9 @@ BOOL TCExecSelfTraceAttachProbe(NSString **summary, NSError **error) {
     BOOL lwrote = [kernel writeBuffer:lockAddr + 8 input:&nw size:4];
     uint32_t lback = [kernel read32OrZero:lockAddr + 8];
     EPTrace("main lock armed lw=0x%x nw=0x%x back=0x%x\n", lw, nw, lback);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE main lock armed lw=0x%x nw=0x%x back=0x%x swapPending",
+        lw, nw, lback]);
     uint32_t lfBefore = [kernel read32OrZero:selfProc + lflagOff];
     /* Arm the helper before touching task->map (all threads it creates now
      * inherit our own map through thread->map). */
@@ -1864,23 +1884,29 @@ BOOL TCExecSelfTraceAttachProbe(NSString **summary, NSError **error) {
     for (volatile int spin = 0; spin < 500000; ++spin) { }
     /* The map swap is the last KRW operation before the syscall: no
      * filesystem or KRW round-trips run while task->map is SpringBoard's. */
-    EPTrace("main pre-swap lfBefore=0x%x\n", lfBefore);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE main pre-swap lfBefore=0x%x", lfBefore]);
     BOOL sw = [kernel writeBuffer:selfTask + EPTaskMapOffset
                             input:&sbMap size:8];
-    EPTrace("main swap wrote=%d\n", sw);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE main swap wrote=%d calling ptrace", sw]);
     errno = 0;
     int tr = ptrace(0 /* PT_TRACE_ME */, 0, NULL, 0);
     int te = errno;
-    EPTrace("main ptrace ret=%d errno=%d\n", tr, te);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE main ptrace ret=%d errno=%d", tr, te]);
     BOOL rw = [kernel writeBuffer:selfTask + EPTaskMapOffset
                             input:&selfMap size:8];
     uint64_t mapAfter = 0;
     (void)EPRead(kernel, selfTask + EPTaskMapOffset, &mapAfter, 8);
     rw = rw && mapAfter == selfMap;
-    EPTrace("main map restored rw=%d\n", rw);
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE main map restored rw=%d", rw]);
     ctx.finished = 1;
     pthread_join(helper, NULL);
-    EPTrace("main joined\n");
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPSTRACE main joined patched=%d attempts=%u",
+        ctx.patched, ctx.attempts]);
     uint64_t allows = 0;
     BOOL allowsOK = EPReadProcTXMAllows(kernel, sbProc, &allows);
     uint32_t lfNow = [kernel read32OrZero:selfProc + lflagOff];
