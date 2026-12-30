@@ -1803,6 +1803,8 @@ typedef struct {
     volatile uint64_t hitDenyAfter;
     volatile int hitWroteRes;
     volatile int hitWroteDeny;
+    volatile int hitDistinct;
+    volatile uint64_t hitSlots[8];
 } EPSpawnPatchCtx;
 
 static uint64_t EPSpawnNowMs(void) {
@@ -1876,6 +1878,12 @@ static int EPSpawnScanStack(TCKernel *kernel, EPSpawnPatchCtx *ctx,
                     (void)EPRead(kernel, args + 0xa0, &denyAfter, 4);
                 }
                 ctx->verdictHit++;
+                BOOL known = NO;
+                for (int hi = 0; hi < ctx->hitDistinct && hi < 8; ++hi) {
+                    if (ctx->hitSlots[hi] == slot) { known = YES; break; }
+                }
+                if (!known && ctx->hitDistinct < 8)
+                    ctx->hitSlots[ctx->hitDistinct++] = slot;
                 ctx->hitSlot = slot;
                 ctx->hitLr = v;
                 ctx->hitRes = res;
@@ -2141,6 +2149,65 @@ BOOL TCExecSpawnChildAttachProbe(NSString **summary, NSError **error) {
     int scrubbed = EPSpawnScrubStale(kernel, &ctx);
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"EPSPAWN scrub staleSandboxSlots=%d", scrubbed]);
+    /* Diagnostic: direct fork() with the same Sandbox verdict patch. */
+    {
+        EPSpawnPatchCtx fctx;
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.targetThread = myThr;
+        fctx.lockAddr = lockAddr;
+        fctx.msgAddr = msgAddr;
+        fctx.slide = kernel.kernelSlide;
+        fctx.sbMap = sbMap;
+        fctx.sbLo = ctx.sbLo;
+        fctx.sbHi = ctx.sbHi;
+        (void)EPSpawnScrubStale(kernel, &fctx);
+        uint64_t flw = 0, fm = 0;
+        BOOL farmed = EPSpawnArmLock(kernel, lockAddr, &flw, &fm);
+        pthread_t fhelper;
+        int fpr = pthread_create(&fhelper, NULL, EPSpawnPatchHelper, &fctx);
+        if (fpr == 0) {
+            while (!fctx.ready) usleep(500);
+            fctx.go = 1;
+            EPMsgbuf fsnap = EPMsgbufSnapshot(kernel);
+            errno = 0;
+            pid_t fk = fork();
+            int ferr = errno;
+            if (fk == 0) _exit(0);
+            fctx.finished = 1;
+            pthread_join(fhelper, NULL);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPSPAWN forktest armed=%d ret=%d errno=%d hit=%d "
+                @"distinct=%d slot0=0x%llx slot1=0x%llx res=0x%llx->0x%llx "
+                @"deny=0x%x->0x%x wr=%d/%d",
+                farmed, (int)fk, ferr, fctx.verdictHit, fctx.hitDistinct,
+                (unsigned long long)fctx.hitSlots[0],
+                (unsigned long long)fctx.hitSlots[1],
+                (unsigned long long)fctx.hitRes,
+                (unsigned long long)fctx.hitResAfter,
+                (unsigned)fctx.hitDenyBefore, (unsigned)fctx.hitDenyAfter,
+                fctx.hitWroteRes, fctx.hitWroteDeny]);
+            if (fk > 0) waitpid(fk, NULL, 0);
+            (void)fsnap;
+        } else {
+            EPSpawnClearLock(kernel, &fctx);
+        }
+    }
+    /* reset shared context for posix_spawn proper */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.targetThread = myThr;
+    ctx.lockAddr = lockAddr;
+    ctx.msgAddr = msgAddr;
+    ctx.slide = kernel.kernelSlide;
+    ctx.sbMap = sbMap;
+    ctx.kernLo = 0xfffffe000aff48a0ULL + kernel.kernelSlide;
+    ctx.kernHi = 0xfffffe000aff5400ULL + kernel.kernelSlide;
+    ctx.patchLo = 0xfffffe000aff5080ULL + kernel.kernelSlide;
+    ctx.patchHi = 0xfffffe000aff5140ULL + kernel.kernelSlide;
+    ctx.sbLo = 0xfffffe000a840000ULL + kernel.kernelSlide;
+    ctx.sbHi = 0xfffffe000a900000ULL + kernel.kernelSlide;
+    lw0 = 0; m0 = 0;
+    armed = EPSpawnArmLock(kernel, lockAddr, &lw0, &m0);
+    ctx.msgAddr = msgAddr;
     pthread_t helper;
     int pr = pthread_create(&helper, NULL, EPSpawnPatchHelper, &ctx);
     if (pr != 0) {
@@ -2166,10 +2233,12 @@ BOOL TCExecSpawnChildAttachProbe(NSString **summary, NSError **error) {
     EPLogMsgbufDelta(kernel, spawnSnap, @"EPSPAWN_SPAWN");
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"EPSPAWN spawn armed=%d sr=%d errno=%d child=%d verdictHit=%d "
-        @"hitSlot=0x%llx hitLr=0x%llx hitRes=0x%llx->0x%llx wrRes=%d "
+        @"distinct=%d slot0=0x%llx slot1=0x%llx hitSlot=0x%llx hitLr=0x%llx hitRes=0x%llx->0x%llx wrRes=%d "
         @"args=0x%llx deny=0x%x->0x%x wrDeny=%d "
         @"lrFound=%d lrSlot=0x%llx lrLast=0x%llx mapSlot=0x%llx mapPatched=%d",
         armed, sr, sErr, (int)child, ctx.verdictHit,
+        ctx.hitDistinct, (unsigned long long)ctx.hitSlots[0],
+        (unsigned long long)ctx.hitSlots[1],
         (unsigned long long)ctx.hitSlot, (unsigned long long)ctx.hitLr,
         (unsigned long long)ctx.hitRes, (unsigned long long)ctx.hitResAfter,
         ctx.hitWroteRes, (unsigned long long)ctx.hitArgs,
