@@ -1749,8 +1749,8 @@ static void *EPSelfStackHelper(void *arg) {
     }
     if (buf) free(buf);
     ctx->attempts = attempts;
-    EPTrace("H unlock-pre patched=%d attempts=%u stop=%d\n", patched,
-            attempts, ctx->stop);
+    EPTrace("H unlock-pre patched=%d attempts=%u\n", patched,
+            attempts);
     /* Release the reporting lock so our parked syscall can continue. */
     {
         uint64_t zero = 0;
