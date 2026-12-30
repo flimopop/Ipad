@@ -2149,47 +2149,48 @@ BOOL TCExecSpawnChildAttachProbe(NSString **summary, NSError **error) {
     int scrubbed = EPSpawnScrubStale(kernel, &ctx);
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"EPSPAWN scrub staleSandboxSlots=%d", scrubbed]);
-    /* Diagnostic: direct fork() with the same Sandbox verdict patch. */
+    /* Diagnostic: query sandbox_check("process-fork") with the same
+     * reporting-lock verdict patch; no fork side effects. */
     {
-        EPSpawnPatchCtx fctx;
-        memset(&fctx, 0, sizeof(fctx));
-        fctx.targetThread = myThr;
-        fctx.lockAddr = lockAddr;
-        fctx.msgAddr = msgAddr;
-        fctx.slide = kernel.kernelSlide;
-        fctx.sbMap = sbMap;
-        fctx.sbLo = ctx.sbLo;
-        fctx.sbHi = ctx.sbHi;
-        (void)EPSpawnScrubStale(kernel, &fctx);
-        uint64_t flw = 0, fm = 0;
-        BOOL farmed = EPSpawnArmLock(kernel, lockAddr, &flw, &fm);
-        pthread_t fhelper;
-        int fpr = pthread_create(&fhelper, NULL, EPSpawnPatchHelper, &fctx);
-        if (fpr == 0) {
-            while (!fctx.ready) usleep(500);
-            fctx.go = 1;
-            EPMsgbuf fsnap = EPMsgbufSnapshot(kernel);
+        EPSpawnPatchCtx sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        sctx.targetThread = myThr;
+        sctx.lockAddr = lockAddr;
+        sctx.msgAddr = msgAddr;
+        sctx.slide = kernel.kernelSlide;
+        sctx.sbMap = sbMap;
+        sctx.sbLo = ctx.sbLo;
+        sctx.sbHi = ctx.sbHi;
+        (void)EPSpawnScrubStale(kernel, &sctx);
+        uint64_t slw = 0, sm = 0;
+        BOOL sarmed = EPSpawnArmLock(kernel, lockAddr, &slw, &sm);
+        pthread_t shelper;
+        int spr = pthread_create(&shelper, NULL, EPSpawnPatchHelper, &sctx);
+        if (spr == 0) {
+            while (!sctx.ready) usleep(500);
+            sctx.go = 1;
+            typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
+            sandbox_check_fn sc = (sandbox_check_fn)dlsym(RTLD_DEFAULT,
+                                                          "sandbox_check");
             errno = 0;
-            pid_t fk = fork();
-            int ferr = errno;
-            if (fk == 0) _exit(0);
-            fctx.finished = 1;
-            pthread_join(fhelper, NULL);
+            int sv = sc ? sc(getpid(), "process-fork", 0) : -99;
+            int serr = errno;
+            sctx.finished = 1;
+            pthread_join(shelper, NULL);
             TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"EPSPAWN forktest armed=%d ret=%d errno=%d hit=%d "
+                @"EPSPAWN sbxtest armed=%d ret=%d errno=%d hit=%d "
                 @"distinct=%d slot0=0x%llx slot1=0x%llx res=0x%llx->0x%llx "
-                @"deny=0x%x->0x%x wr=%d/%d",
-                farmed, (int)fk, ferr, fctx.verdictHit, fctx.hitDistinct,
-                (unsigned long long)fctx.hitSlots[0],
-                (unsigned long long)fctx.hitSlots[1],
-                (unsigned long long)fctx.hitRes,
-                (unsigned long long)fctx.hitResAfter,
-                (unsigned)fctx.hitDenyBefore, (unsigned)fctx.hitDenyAfter,
-                fctx.hitWroteRes, fctx.hitWroteDeny]);
-            if (fk > 0) waitpid(fk, NULL, 0);
-            (void)fsnap;
+                @"args=0x%llx deny=0x%x->0x%x wr=%d/%d",
+                sarmed, sv, serr, sctx.verdictHit, sctx.hitDistinct,
+                (unsigned long long)sctx.hitSlots[0],
+                (unsigned long long)sctx.hitSlots[1],
+                (unsigned long long)sctx.hitRes,
+                (unsigned long long)sctx.hitResAfter,
+                (unsigned long long)sctx.hitArgs,
+                (unsigned)sctx.hitDenyBefore, (unsigned)sctx.hitDenyAfter,
+                sctx.hitWroteRes, sctx.hitWroteDeny]);
         } else {
-            EPSpawnClearLock(kernel, &fctx);
+            EPSpawnClearLock(kernel, &sctx);
         }
     }
     /* reset shared context for posix_spawn proper */
