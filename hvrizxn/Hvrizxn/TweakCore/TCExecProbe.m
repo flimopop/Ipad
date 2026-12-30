@@ -4124,11 +4124,14 @@ static uint32_t EPReadBE32(const uint8_t *p) {
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-/* Read the embedded SuperBlob's first CodeDirectory flags and the CMS slot
- * (type 0x10000) magic/length straight out of the Mach-O file. */
+/* Read the embedded SuperBlob's first CodeDirectory flags, the CMS slot
+ * (type 0x10000) magic/length, and the LC_CODE_SIGNATURE range straight out
+ * of the Mach-O file. */
 static void EPInspectMachOSig(NSString *path, uint32_t *flagsOut,
-                              uint32_t *cmsLenOut, uint32_t *cmsMagicOut) {
+                              uint32_t *cmsLenOut, uint32_t *cmsMagicOut,
+                              uint32_t *sigOffOut, uint32_t *sigSizeOut) {
     uint32_t flags = 0xffffffffu, cmsLen = 0, cmsMagic = 0;
+    uint32_t sigOff = 0, sigSize = 0;
     int fd = open(path.fileSystemRepresentation, O_RDONLY);
     if (fd >= 0) {
         off_t sz = lseek(fd, 0, SEEK_END);
@@ -4149,6 +4152,8 @@ static void EPInspectMachOSig(NSString *path, uint32_t *flagsOut,
                             lc->cmdsize >= sizeof(struct linkedit_data_command)) {
                             const struct linkedit_data_command *cs =
                                 (const struct linkedit_data_command *)lc;
+                            sigOff = cs->dataoff;
+                            sigSize = cs->datasize;
                             if ((off_t)cs->dataoff + 12 <= sz) {
                                 const uint8_t *sb = buf + cs->dataoff;
                                 uint32_t count = EPReadBE32(sb + 8);
@@ -4186,6 +4191,8 @@ static void EPInspectMachOSig(NSString *path, uint32_t *flagsOut,
     if (flagsOut) *flagsOut = flags;
     if (cmsLenOut) *cmsLenOut = cmsLen;
     if (cmsMagicOut) *cmsMagicOut = cmsMagic;
+    if (sigOffOut) *sigOffOut = sigOff;
+    if (sigSizeOut) *sigSizeOut = sigSize;
 }
 
 /* Read the msgbuf delta since pre as a printable string (no logging). */
@@ -4228,11 +4235,12 @@ static EPAdhocKind EPProbeAdhocPath(TCKernel *kernel, NSString *path,
                                     NSString *tag, BOOL allowSelect,
                                     uint64_t *outAddr) {
     uint32_t sigFlags = 0xffffffffu, cmsLen = 0, cmsMagic = 0;
-    EPInspectMachOSig(path, &sigFlags, &cmsLen, &cmsMagic);
+    uint32_t sigOff = 0, sigSize = 0;
+    EPInspectMachOSig(path, &sigFlags, &cmsLen, &cmsMagic, &sigOff, &sigSize);
     BOOL adhocSig = (sigFlags != 0xffffffffu) && (sigFlags & 0x2);
     TCTweakCoreWatcherLog([NSString stringWithFormat:
-        @"EPADHOC %@ sig flags=0x%x adhoc=%d cms=0x%x/%u",
-        tag, sigFlags, adhocSig, cmsMagic, cmsLen]);
+        @"EPADHOC %@ sig flags=0x%x adhoc=%d cms=0x%x/%u sig=0x%x+0x%x",
+        tag, sigFlags, adhocSig, cmsMagic, cmsLen, sigOff, sigSize]);
     EPMsgbuf mbOpen = EPMsgbufSnapshot(kernel);
     errno = 0;
     int fd = open(path.fileSystemRepresentation, O_RDONLY);
@@ -4244,6 +4252,37 @@ static EPAdhocKind EPProbeAdhocPath(TCKernel *kernel, NSString *path,
             @"EPADHOC %@ open=-1 errno=%d", tag, oerr]);
         return EPAdhocKindNone;
     }
+    /* dyld attaches the vnode code-signing blob through F_ADDFILESIGS_*
+     * before mapping; a bare mmap(PROT_EXEC) only asks AMFI LV about an
+     * already-attached cs_blob. Ask the kernel to read and validate the
+     * embedded SuperBlob here and return the cdhash it accepted. */
+    BOOL fcntlOK = NO;
+    char cdhashHex[41] = {0};
+    int ferr = 0, fhashType = -1;
+    if (sigOff && sigSize) {
+        struct fsignatures fs = {0};
+        fs.fs_file_start = 0;
+        fs.fs_blob_start = (void *)(uintptr_t)sigOff;
+        fs.fs_blob_size = sigSize;
+        fs.fs_fsignatures_size = sizeof(fs);
+        EPMsgbuf mbFs = EPMsgbufSnapshot(kernel);
+        errno = 0;
+        int fr = fcntl(fd, F_ADDFILESIGS_INFO, &fs);
+        ferr = errno;
+        fcntlOK = (fr == 0);
+        EPLogMsgbufDelta(kernel, mbFs,
+            [NSString stringWithFormat:@"ADHOC_FSIG_%@", tag]);
+        if (fcntlOK) {
+            for (int k = 0; k < 20; ++k) {
+                snprintf(cdhashHex + k * 2, 3, "%02x",
+                         (unsigned char)fs.fs_cdhash[k]);
+            }
+            fhashType = fs.fs_hash_type;
+        }
+    }
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"EPADHOC %@ fcntl_addsig ok=%d errno=%d cdhash=%s ht=%d",
+        tag, fcntlOK, ferr, cdhashHex, fhashType]);
     EPMsgbuf mbMap = EPMsgbufSnapshot(kernel);
     errno = 0;
     void *m = mmap(NULL, 0x8000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
@@ -4268,7 +4307,8 @@ static EPAdhocKind EPProbeAdhocPath(TCKernel *kernel, NSString *path,
         return EPAdhocKindMapped;
     }
     if (m != MAP_FAILED) munmap(m, 0x8000);
-    if (!(allowSelect && adhocSig && !noCdhash)) {
+    BOOL validBlob = fcntlOK || !noCdhash;
+    if (!(allowSelect && adhocSig && validBlob)) {
         close(fd);
         return EPAdhocKindNone;
     }
