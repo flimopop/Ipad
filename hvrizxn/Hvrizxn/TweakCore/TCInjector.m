@@ -348,6 +348,16 @@ static void TCDumpProcOSE(TCKernel *kernel, uint64_t proc, NSString *tag,
     }
 
     BOOL ok = NO;
+    if ([proc.name isEqualToString:@"SpringBoard"]) {
+        NSString *sbTraceSummary = nil;
+        NSError *sbTraceError = nil;
+        BOOL sbTraceOK = TCExecSpringBoardSelfTraceProbe(&sbTraceSummary,
+                                                         &sbTraceError);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPSBTRACE %@: %@", sbTraceOK ? @"PASS" : @"FAIL",
+            sbTraceOK ? (sbTraceSummary ?: @"") :
+                (sbTraceError.localizedDescription ?: @"unknown")]);
+    }
     {
         NSString *remapSummary = nil;
         NSError *remapError = nil;

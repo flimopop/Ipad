@@ -54,6 +54,13 @@ FOUNDATION_EXPORT BOOL TCExecTracerAttachProbe(pid_t tracerPid,
 FOUNDATION_EXPORT BOOL TCExecSelfTraceAttachProbe(NSString * _Nullable * _Nullable summary,
                                                   NSError * _Nullable * _Nullable error);
 
+/* Call ptrace(PT_TRACE_ME) remotely inside SpringBoard (active Duo general
+ * session targeting SpringBoard). The Sandbox system-debug denial is parked
+ * in the evaluator reporting lock and its verdict zeroed via EPSBLOCK helper;
+ * cs_allow_invalid(SpringBoard) then flips its own TXM allowsInvalidCode bit. */
+FOUNDATION_EXPORT BOOL TCExecSpringBoardSelfTraceProbe(NSString * _Nullable * _Nullable summary,
+                                                       NSError * _Nullable * _Nullable error);
+
 /* Kernel pmap leaf/block PTE for a kernel VA. Bit 7 is AP[2] (1 = RO). */
 FOUNDATION_EXPORT BOOL EPKernelLeafInfoPublic(TCKernel *kernel, uint64_t kva,
                                                uint64_t *pteOut);

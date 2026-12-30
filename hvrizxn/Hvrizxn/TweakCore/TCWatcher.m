@@ -340,28 +340,10 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             }
         }
         {
-            /* Flip SpringBoard's TXM allowsInvalidCode via an in-process
-             * ptrace(PT_TRACE_ME) while task->map temporarily aliases the
-             * SpringBoard vm_map. The Sandbox system-debug denial is parked
-             * in the evaluator reporting lock and its verdict zeroed on our
-             * kernel stack (same geometry as EPSBLOCK). */
-            NSError *selfAttachError = nil;
-            NSString *selfAttachSummary = nil;
-            BOOL selfAttachOK = TCExecSelfTraceAttachProbe(&selfAttachSummary,
-                                                           &selfAttachError);
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"EPSELF %@: %@", selfAttachOK ? @"PASS" : @"FAIL",
-                selfAttachOK ? (selfAttachSummary ?: @"") :
-                    (selfAttachError.localizedDescription ?: @"unknown")]);
-            TCProcessInfo *sbInfo =
-                [TCProcess.shared processNamed:@"SpringBoard"];
-            uint64_t sbAllows = 0;
-            if (sbInfo.procAddress)
-                (void)EPReadProcTXMAllows(k, sbInfo.procAddress, &sbAllows);
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"TRACERATTACH SpringBoard allows post=0x%llx bit0=%llu ready=%d",
-                (unsigned long long)sbAllows,
-                (unsigned long long)(sbAllows & 1), selfAttachOK]);
+            /* EPSELF (self task->map swap) hangs in the KRW socket write
+             * after the map flips; SpringBoard's self-trace is now done
+             * remotely inside the Duo session in injectDylibAtPath. */
+            TCTweakCoreWatcherLog(@"EPSELF skipped: using SpringBoard remote self-trace");
         }
         NSError *hookError = nil;
         BOOL hooked = NO;
