@@ -1855,7 +1855,8 @@ static int EPSpawnScanStack(TCKernel *kernel, EPSpawnPatchCtx *ctx,
         uint64_t slot = start + (uint64_t)i * 8;
         /* 1) Sandbox denial parked on the reporting lock: result qword at
          * slot+0x20 begins with 0x60000005 and caller LR is in Sandbox kext. */
-        if (v >= ctx->sbLo && v < ctx->sbHi && slot + 0x28 <= base + 0x4000) {
+        if (EPSpawnIsSandboxCand(v, ctx->slide) &&
+            slot + 0x28 <= base + 0x4000) {
             uint64_t res = 0;
             if (EPRead(kernel, slot + 0x20, &res, 8) &&
                 ((res >> 32) == 0x60000005ULL)) {
@@ -1919,6 +1920,19 @@ static int EPSpawnScanStack(TCKernel *kernel, EPSpawnPatchCtx *ctx,
     return actions;
 }
 
+static BOOL EPSpawnIsSandboxCand(uint64_t v, uint64_t slide) {
+    const uint64_t cands[4] = {
+        0xfffffe000a856c48ULL,
+        0xfffffe000a857e90ULL,
+        0xfffffe000a86689cULL,
+        0xfffffe000a86fdf4ULL
+    };
+    for (int i = 0; i < 4; ++i) {
+        if (v == cands[i] + slide) return YES;
+    }
+    return NO;
+}
+
 static int EPSpawnScrubStale(TCKernel *kernel, EPSpawnPatchCtx *ctx) {
     uint64_t ksRaw = 0;
     if (!EPRead(kernel, ctx->targetThread + 0x150, &ksRaw, 8)) return 0;
@@ -1937,7 +1951,7 @@ static int EPSpawnScrubStale(TCKernel *kernel, EPSpawnPatchCtx *ctx) {
     const uint64_t *words = (const uint64_t *)buf;
     for (size_t i = 0; i + 5 < 0x4000 / 8; ++i) {
         uint64_t v = EPNormalizePointer(words[i]);
-        if (v < ctx->sbLo || v >= ctx->sbHi) continue;
+        if (!EPSpawnIsSandboxCand(v, ctx->slide)) continue;
         uint64_t slot = base + (uint64_t)i * 8;
         uint64_t res = 0;
         if (!EPRead(kernel, slot + 0x20, &res, 8)) continue;
