@@ -4355,37 +4355,6 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
         if (error) *error = EPError(41, @"target task/map unavailable");
         return NO;
     }
-    {
-        /* TXMAddressSpace_t.allowsInvalidCode (bool at +0x30, reached via
-         * vm_map->pmap +0x58, pmap->txm_addr_space +0x88). Flip it so the
-         * pmap/SPTM/TXM accepts XNU_USER_DEBUG frames and AssociateDebugRegion
-         * for this target address space. */
-        uint64_t pmapRaw = 0, pmap = 0, txmRaw = 0, txm = 0;
-        if (EPRead(kernel, map + 0x58, &pmapRaw, 8))
-            pmap = EPNormalizePointer(pmapRaw);
-        if (pmap && EPRead(kernel, pmap + 0x88, &txmRaw, 8))
-            txm = EPNormalizePointer(txmRaw);
-        uint64_t oldWord = 0;
-        BOOL oldOK = txm && EPRead(kernel, txm + 0x30, &oldWord, 8);
-        TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"TXMFLIP sb map=0x%llx pmap=0x%llx txm=0x%llx oldOK=%d old=0x%llx bit0=%llu",
-            (unsigned long long)map, (unsigned long long)pmap,
-            (unsigned long long)txm, oldOK, (unsigned long long)oldWord,
-            (unsigned long long)(oldWord & 1)]);
-        if (oldOK && txm >= 0xffff800000000000ULL && txm != ~0ULL) {
-            if ((oldWord & 1) == 0) {
-                uint8_t one = 1;
-                BOOL wrote = [kernel writeBuffer:txm + 0x30
-                                           input:&one size:1];
-                uint64_t back = 0;
-                BOOL backOK = EPRead(kernel, txm + 0x30, &back, 8);
-                TCTweakCoreWatcherLog([NSString stringWithFormat:
-                    @"TXMFLIP wrote=%d backOK=%d back=0x%llx bit0=%llu",
-                    wrote, backOK, (unsigned long long)back,
-                    (unsigned long long)(back & 1)]);
-            }
-        }
-    }
     NSString *hookPath = [NSBundle.mainBundle.resourcePath
         stringByAppendingPathComponent:@"TweakCoreShims/TweakCoreHook.dylib"];
     void *hookHandle = dlopen(hookPath.UTF8String, RTLD_NOW | RTLD_NOLOAD);
@@ -4903,7 +4872,31 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             }
         }
         uint32_t oldF = 0, newF = 0;
-        patched = EPPatchEntryFlags(kernel, entry, &oldF, &newF);
+        if (epAnonDebug) {
+            uint64_t oldWord = 0;
+            (void)EPRead(kernel, entry + EPEntryFlagsOffset, &oldWord, 8);
+            oldF = (uint32_t)oldWord;
+            newF = (oldF & ~(uint32_t)(EPFlagProtMask |
+                                        EPFlagMaxProtMask)) |
+                (7u << EPFlagProtShift) | (7u << EPFlagMaxProtShift) |
+                EPFlagCSMAssociated | EPFlagResilientCodesign |
+                EPFlagXNUUserDebug;
+            uint64_t newWord = (oldWord & 0xffffffff00000000ULL) |
+                (uint64_t)newF;
+            BOOL wrote = (newWord == oldWord);
+            if (!wrote) {
+                if (newWord > oldWord) {
+                    wrote = [kernel kmax64:entry + EPEntryFlagsOffset
+                                     value:newWord];
+                } else {
+                    wrote = [kernel write64:entry + EPEntryFlagsOffset
+                                      value:newWord observed:NO];
+                }
+            }
+            patched = wrote;
+        } else {
+            patched = EPPatchEntryFlags(kernel, entry, &oldF, &newF);
+        }
         uint64_t back = 0;
         (void)EPRead(kernel, entry + EPEntryFlagsOffset, &back, 8);
         postFlags = (uint32_t)(back & 0xffffffffULL);
@@ -4911,7 +4904,7 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             @"EPREMAP patch entry=0x%llx ok=%d old=0x%x new=0x%x back=0x%x %@",
             (unsigned long long)entry, patched, oldF, newF, postFlags,
             EPDescribeFlags(postFlags)]);
-        if (patched && remapOK && remapCode == 0) {
+        if (!epAnonDebug && patched && remapOK && remapCode == 0) {
             uint64_t protArgs[8] = {(uint64_t)sbTaskPort, targetAddr,
                 mapSize, 0, VM_PROT_READ | VM_PROT_EXECUTE, 0, 0, 0};
             uint64_t protRet = ~0ULL;
@@ -4961,7 +4954,8 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             uint32_t oldF = (uint32_t)oldWord;
             uint32_t newF = oldF;
             newF = (newF & ~(uint32_t)(EPFlagProtMask | EPFlagMaxProtMask)) |
-                (5u << EPFlagProtShift) | (7u << EPFlagMaxProtShift);
+                ((epAnonDebug ? 7u : 5u) << EPFlagProtShift) |
+                (7u << EPFlagMaxProtShift);
             if (!epAnonDebug) {
                 newF &= ~(uint32_t)(EPFlagResilientCodesign |
                     EPFlagXNUUserDebug);
