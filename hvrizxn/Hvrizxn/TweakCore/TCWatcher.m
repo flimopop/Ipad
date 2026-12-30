@@ -347,6 +347,14 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 TCExecDumpProcEntitlements(k, selfEntInfo.procAddress, @"self");
             if (sbEntInfo.procAddress)
                 TCExecDumpProcEntitlements(k, sbEntInfo.procAddress, @"SpringBoard");
+            NSString *spawnSummary = nil;
+            NSError *spawnError = nil;
+            BOOL spawnOK = TCExecSpawnChildAttachProbe(&spawnSummary,
+                                                       &spawnError);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPSPAWN %@: %@", spawnOK ? @"PASS" : @"FAIL",
+                spawnOK ? (spawnSummary ?: @"") :
+                    (spawnError.localizedDescription ?: @"unknown")]);
         }
         NSError *hookError = nil;
         BOOL hooked = NO;

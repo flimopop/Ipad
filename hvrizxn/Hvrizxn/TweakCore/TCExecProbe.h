@@ -45,6 +45,14 @@ FOUNDATION_EXPORT void TCExecDumpProcEntitlements(TCKernel *kernel,
                                                   uint64_t procAddress,
                                                   NSString *tag);
 
+/* POSIX_SPAWN_START_SUSPENDED child with kern_exec's local map pointer
+ * patched to SpringBoard's vm_map just before swap_task_map(), so the child's
+ * task->map gets a valid PAC signature for that map. Then PT_ATTACHEXC from
+ * Hvrizxn to the suspended child drives cs_allow_invalid(child) into
+ * SpringBoard's TXM AllowInvalidCode selector. */
+FOUNDATION_EXPORT BOOL TCExecSpawnChildAttachProbe(NSString * _Nullable * _Nullable summary,
+                                                   NSError * _Nullable * _Nullable error);
+
 /* Hijacked tracer process calls ptrace(PT_ATTACHEXC, our pid) while our
  * task->map temporarily points at SpringBoard's vm_map, steering
  * cs_allow_invalid()'s TXM AllowInvalidCode selector into SpringBoard's
