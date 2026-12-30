@@ -4564,7 +4564,6 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             }
         }
     }
-    } /* !epAnonDebug */
 
     {
         /* Alternative path: Hvrizxn itself fetches SpringBoard's task port
