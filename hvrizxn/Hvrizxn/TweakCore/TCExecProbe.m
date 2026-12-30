@@ -929,6 +929,40 @@ static BOOL EPWriteKernelRO(TCKernel *kernel, uint64_t kva,
     return wrote && backOK;
 }
 
+/* Locate a MAC policy's ops table from the runtime policy list. */
+static uint64_t EPFindPolicyOps(TCKernel *kernel, const char *want) {
+    uint64_t listAddr = 0xfffffe0007e9b0c0ULL + kernel.kernelSlide;
+    uint32_t hdr[6] = {0};
+    uint64_t entriesRaw = 0;
+    if (!EPRead(kernel, listAddr, hdr, sizeof(hdr))) return 0;
+    if (!EPRead(kernel, listAddr + 0x18, &entriesRaw, 8)) return 0;
+    uint64_t entries = EPNormalizePointer(entriesRaw);
+    if (!EPIsKernelPointer(entries)) return 0;
+    uint32_t count = hdr[2] + 1;
+    if (count > 8) count = 8;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t mpcRaw = 0, nameRaw = 0, opsRaw = 0;
+        if (!EPRead(kernel, entries + (uint64_t)i * 8, &mpcRaw, 8) ||
+            !mpcRaw) continue;
+        uint64_t mpc = EPNormalizePointer(mpcRaw);
+        if (!EPIsKernelPointer(mpc)) continue;
+        char name[32] = {0};
+        if (EPRead(kernel, mpc, &nameRaw, 8)) {
+            uint64_t np = EPNormalizePointer(nameRaw);
+            if (EPIsKernelPointer(np)) {
+                (void)EPRead(kernel, np, name, sizeof(name) - 1);
+            }
+        }
+        if (strstr(name, want)) {
+            if (EPRead(kernel, mpc + 0x20, &opsRaw, 8)) {
+                uint64_t ops = EPNormalizePointer(opsRaw);
+                if (EPIsKernelPointer(ops)) return ops;
+            }
+        }
+    }
+    return 0;
+}
+
 /* Null Sandbox's mpo_proc_check_syscall_unix hook (mac_policy_ops+0x3e0) in
  * the read-only kext __DATA_CONST ops table via its writable physical
  * aperture alias. This lifts the protobox syscall allowlist (which blocks
@@ -4355,6 +4389,97 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
         if (error) *error = EPError(41, @"target task/map unavailable");
         return NO;
     }
+    {
+        /* 1. Null the MACF hooks that gate debugger-style invalidation:
+         *    AMFI proc_check_debug (+0x4e8) / proc_check_run_cs_invalid (+0x998)
+         *    and Sandbox proc_check_syscall_unix (+0x3e0) / proc_check_debug (+0x4e8).
+         *    They live in kext __DATA_CONST; write through the physical aperture
+         *    alias (same primitive as EPWriteKernelRO). A NULL hook is skipped
+         *    by MACF dispatch and needs no pointer authentication. */
+        uint64_t amfiOps = EPFindPolicyOps(kernel, "AMFI");
+        uint64_t sandboxOps = EPFindPolicyOps(kernel, "Sandbox");
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPHOOK ops amfi=0x%llx sandbox=0x%llx",
+            (unsigned long long)amfiOps, (unsigned long long)sandboxOps]);
+        uint64_t zero = 0;
+        const struct { uint64_t ops; uint64_t off; const char *name; } hooks[] = {
+            {amfiOps, 0x4e8, "amfi_procDebug"},
+            {amfiOps, 0x998, "amfi_runCsInvalid"},
+            {sandboxOps, 0x3e0, "sb_syscallUnix"},
+            {sandboxOps, 0x4e8, "sb_procDebug"},
+        };
+        for (size_t hi = 0; hi < sizeof(hooks) / sizeof(hooks[0]); ++hi) {
+            if (!hooks[hi].ops) continue;
+            uint64_t addr = hooks[hi].ops + hooks[hi].off;
+            uint64_t before = 0;
+            BOOL r0 = EPRead(kernel, addr, &before, 8);
+            BOOL w = (before != 0) ? EPWriteKernelRO(kernel, addr, &zero, 8) : YES;
+            uint64_t after = 0;
+            BOOL r1 = EPRead(kernel, addr, &after, 8);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPHOOK %s addr=0x%llx read=%d before=0x%llx wrote=%d after=0x%llx ok=%d",
+                hooks[hi].name, (unsigned long long)addr, r0,
+                (unsigned long long)before, w, (unsigned long long)after,
+                r1 && after == 0]);
+        }
+        /* 2. Call ptrace(PT_TRACE_ME) from SpringBoard through the Duo session.
+         *    With the hooks NULL, AMFI allows cs_allow_invalid() on SpringBoard,
+         *    which invokes TXM AllowInvalidCode + vm_map_cs_wx_enable. */
+        uint64_t ptArgs[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        uint64_t ptRet = ~0ULL;
+        NSError *ptErr = nil;
+        EPMsgbuf mbPt = EPMsgbufSnapshot(kernel);
+        BOOL ptOK = krw_duo_general_call_name("ptrace", ptArgs, &ptRet, &ptErr);
+        EPLogMsgbufDelta(kernel, mbPt, @"EPTTRACE");
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPTTRACE callOK=%d ret=0x%llx err=%@",
+            ptOK, (unsigned long long)ptRet,
+            ptErr.localizedDescription ?: @"none"]);
+        if (!ptOK || (int)ptRet != 0) {
+            uint64_t scArgs[8] = {26 /* SYS_ptrace */, 0, 0, 0, 0, 0, 0, 0};
+            uint64_t scRet = ~0ULL;
+            NSError *scErr = nil;
+            EPMsgbuf mbSc = EPMsgbufSnapshot(kernel);
+            BOOL scOK = krw_duo_general_call_name("syscall", scArgs, &scRet,
+                                                  &scErr);
+            EPLogMsgbufDelta(kernel, mbSc, @"EPTTRACE_SYSCALL");
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"EPTTRACE syscall callOK=%d ret=0x%llx err=%@",
+                scOK, (unsigned long long)scRet,
+                scErr.localizedDescription ?: @"none"]);
+        }
+        /* 3. Read SpringBoard's TXM allowsInvalidCode. */
+        uint64_t pmapRaw = 0, pmap = 0, txmRaw = 0, txm = 0;
+        if (EPRead(kernel, map + 0x58, &pmapRaw, 8))
+            pmap = EPNormalizePointer(pmapRaw);
+        if (pmap && EPRead(kernel, pmap + 0x88, &txmRaw, 8))
+            txm = EPNormalizePointer(txmRaw);
+        uint64_t allowsWord = 0;
+        BOOL allowsOK = txm && EPRead(kernel, txm + 0x30, &allowsWord, 8);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"EPHOOK txm map=0x%llx pmap=0x%llx txm=0x%llx allowsOK=%d allows=0x%llx bit0=%llu",
+            (unsigned long long)map, (unsigned long long)pmap,
+            (unsigned long long)txm, allowsOK,
+            (unsigned long long)allowsWord,
+            (unsigned long long)(allowsWord & 1)]);
+        /* 4. Clear P_LTRACED/P_LSIGEXC that PT_TRACE_ME set on SpringBoard. */
+        if (targetProcAddress) {
+            uint32_t lf = [kernel read32OrZero:targetProcAddress + 0x448];
+            if (lf & 0xC00u) {
+                uint32_t fixed = lf & ~(0x400u | 0x800u);
+                BOOL w = [kernel writeBuffer:targetProcAddress + 0x448
+                                       input:&fixed size:4];
+                uint32_t back = [kernel read32OrZero:targetProcAddress + 0x448];
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"EPHOOK lflag cleared lf=0x%x fixed=0x%x wrote=%d back=0x%x",
+                    lf, fixed, w, back]);
+            }
+        }
+        if (!(allowsOK && (allowsWord & 1))) {
+            if (error) *error = EPError(68, @"TXM allowsInvalidCode not set after ptrace");
+            return NO;
+        }
+    }
     NSString *hookPath = [NSBundle.mainBundle.resourcePath
         stringByAppendingPathComponent:@"TweakCoreShims/TweakCoreHook.dylib"];
     void *hookHandle = dlopen(hookPath.UTF8String, RTLD_NOW | RTLD_NOLOAD);
@@ -4878,7 +5003,7 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             oldF = (uint32_t)oldWord;
             newF = (oldF & ~(uint32_t)(EPFlagProtMask |
                                         EPFlagMaxProtMask)) |
-                (7u << EPFlagProtShift) | (7u << EPFlagMaxProtShift) |
+                (5u << EPFlagProtShift) | (7u << EPFlagMaxProtShift) |
                 EPFlagCSMAssociated | EPFlagResilientCodesign |
                 EPFlagXNUUserDebug;
             uint64_t newWord = (oldWord & 0xffffffff00000000ULL) |
@@ -4954,8 +5079,7 @@ BOOL TCExecProbeRemapTest(uint64_t targetProcAddress, pid_t selfPid,
             uint32_t oldF = (uint32_t)oldWord;
             uint32_t newF = oldF;
             newF = (newF & ~(uint32_t)(EPFlagProtMask | EPFlagMaxProtMask)) |
-                ((epAnonDebug ? 7u : 5u) << EPFlagProtShift) |
-                (7u << EPFlagMaxProtShift);
+                (5u << EPFlagProtShift) | (7u << EPFlagMaxProtShift);
             if (!epAnonDebug) {
                 newF &= ~(uint32_t)(EPFlagResilientCodesign |
                     EPFlagXNUUserDebug);
