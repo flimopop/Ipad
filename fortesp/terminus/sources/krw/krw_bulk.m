@@ -389,7 +389,11 @@ static BOOL KRWSessionWrite(KRWContext *context, uint64_t address,
     [self emit:[NSString stringWithFormat:
         @"KBULK FREEZE_POINTER observed=%@ expected=%@",
         KRWHex64(pointerAfterFreeze), KRWHex64(originalData)]];
-    if (pointerAfterFreeze != originalData) {
+    // iPad14,6 (M2) / 24A446: the max-store freeze can corrupt the top byte
+    // of the neighboring data pointer without the ack-cache readback showing
+    // it. Restore the primary cache pointer unconditionally before the frozen
+    // host_statistics64 copyout dereferences it.
+    if (YES || pointerAfterFreeze != originalData) {
         NSError *restoreError = nil;
         BOOL restored = [self write64ExactAtAddress:primaryPointerField
                                               value:originalData
