@@ -14,7 +14,6 @@
 #import "../kexploit/offsets.h"
 #import "../terminus/sources/krw/rc_layout.h"
 #import <mach-o/loader.h>
-#import <libproc.h>
 #import <pthread.h>
 #import <stdatomic.h>
 #import <math.h>
@@ -22,6 +21,9 @@
 #import <time.h>
 #import <unistd.h>
 #import <QuartzCore/QuartzCore.h>
+
+// libproc is not exposed in the public iOS SDK; call the dyld-exported symbol.
+extern int proc_name(int pid, void *buffer, uint32_t bufferSize);
 
 #define ESP_MAX_ENTITIES   48
 #define ESP_MAX_PLAYERS    256
