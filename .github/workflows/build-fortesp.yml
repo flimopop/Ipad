@@ -9,7 +9,7 @@ on:
 
 jobs:
   ipa:
-    runs-on: macos-26
+    runs-on: xcode-27
     defaults:
       run:
         working-directory: fortesp
@@ -55,4 +55,5 @@ jobs:
           path: fortesp/build/FortESP-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
+
 

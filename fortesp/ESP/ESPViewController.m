@@ -391,6 +391,7 @@
 }
 
 - (void)writeStatusFile {
+    NSString *engineStatus = self.engine.statusText ?: @"";
     NSString *status = [NSString stringWithFormat:
         @"overlay=%d\nwin=0x%llx\nlayer=0x%llx\norient=%u\ncanvas=%.0fx%.0f\nkeepalive=%d\n"
          "krw_ready=%d\nkrw_active=%d\nengine=%d\nbusy=%d\npid=%d\nattached=%d\n"
@@ -411,7 +412,7 @@
         self.engine.drawBoxes ? 1 : 0, self.engine.drawNames ? 1 : 0,
         self.engine.drawHealth ? 1 : 0, self.engine.drawLines ? 1 : 0,
         self.engine.drawHeader ? 1 : 0,
-        (self.engine.statusText ?: @"").UTF8String];
+        engineStatus.UTF8String];
     NSError *err = nil;
     [status writeToFile:[self docsPath:@"esp_status.txt"] atomically:YES encoding:NSUTF8StringEncoding error:&err];
 }
