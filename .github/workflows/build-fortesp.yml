@@ -1,0 +1,57 @@
+name: build-fortesp-ipad146
+
+on:
+  push:
+    paths:
+      - 'fortesp/**'
+      - '.github/workflows/build-fortesp.yml'
+  workflow_dispatch:
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    defaults:
+      run:
+        working-directory: fortesp
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain probe
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Static sanity checks
+        run: |
+          set -euo pipefail
+          grep -q 'iPad14,6' kexploit/terminus_backend.m
+          test -f ESP/FortESPEngine.m
+          test -f ESP/ESPViewController.m
+          test -f MemInspector/CMIVMWrapper.m
+          test -f terminus/resources/read_template.hwx
+
+      - name: Build unsigned arm64e IPA
+        run: |
+          set -euo pipefail
+          rm -rf build
+          xcodebuild -project TerminusSpringBoardOverlay.xcodeproj \
+            -target TerminusSpringBoardOverlay \
+            -configuration Release -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            SYMROOT="$PWD/build" OBJROOT="$PWD/build/obj" build
+          APP="build/Release-iphoneos/FortESP.app"
+          test -d "$APP"
+          ls -la "$APP" | head -60
+          test -f "$APP/read_template.hwx"
+          rm -rf build/Payload && mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          (cd build && zip -qry FortESP-unsigned.ipa Payload)
+          sha256sum build/FortESP-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FortESP-unsigned-ipad146
+          path: fortesp/build/FortESP-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
