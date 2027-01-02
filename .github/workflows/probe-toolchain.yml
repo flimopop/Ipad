@@ -1,0 +1,45 @@
+name: probe-toolchain
+
+on:
+  workflow_dispatch:
+
+jobs:
+  latest:
+    runs-on: macos-latest
+    steps:
+      - name: Probe
+        run: |
+          {
+            echo "runner image: $ImageOS"
+            sw_vers
+            xcodebuild -version || true
+            xcrun --sdk iphoneos --show-sdk-version || true
+            ls -1 /Applications | grep -i xcode || true
+          } > "$RUNNER_TEMP/toolchain-latest.txt" 2>&1
+          cat "$RUNNER_TEMP/toolchain-latest.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-latest
+          path: ${{ runner.temp }}/toolchain-latest.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  macos26:
+    runs-on: macos-26
+    steps:
+      - name: Probe
+        run: |
+          {
+            echo "runner image: $ImageOS"
+            sw_vers
+            xcodebuild -version || true
+            xcrun --sdk iphoneos --show-sdk-version || true
+            ls -1 /Applications | grep -i xcode || true
+          } > "$RUNNER_TEMP/toolchain-26.txt" 2>&1
+          cat "$RUNNER_TEMP/toolchain-26.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-26
+          path: ${{ runner.temp }}/toolchain-26.txt
+          if-no-files-found: error
+          retention-days: 1
