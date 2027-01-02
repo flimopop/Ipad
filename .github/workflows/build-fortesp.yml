@@ -1,4 +1,4 @@
-name: build-fortesp-ipad146
+﻿name: build-fortesp-ipad146
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   ipa:
-    runs-on: xcode-27
+    runs-on: macos-26
     defaults:
       run:
         working-directory: fortesp
@@ -55,3 +55,4 @@ jobs:
           path: fortesp/build/FortESP-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
+
