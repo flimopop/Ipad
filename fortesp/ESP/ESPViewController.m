@@ -158,11 +158,18 @@
 
 - (void)appendLog:(NSString *)line {
     if (line.length == 0) return;
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"HH:mm:ss";
+    NSString *stamped = [NSString stringWithFormat:@"[%@] %@", [df stringFromDate:[NSDate date]], line];
+    @synchronized (self) {
+        NSString *path = [self docsPath:@"esp_steps.log"];
+        NSString *old = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        if (old.length > 64000) old = [old substringFromIndex:old.length - 32000];
+        NSString *next = old.length ? [NSString stringWithFormat:@"%@\n%@", old, stamped] : stamped;
+        [next writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         NSString *existing = self.logView.text ?: @"";
-        NSDateFormatter *df = [[NSDateFormatter alloc] init];
-        df.dateFormat = @"HH:mm:ss";
-        NSString *stamped = [NSString stringWithFormat:@"[%@] %@", [df stringFromDate:[NSDate date]], line];
         NSString *merged = existing.length ? [NSString stringWithFormat:@"%@\n%@", existing, stamped] : stamped;
         if (merged.length > 8000) merged = [merged substringFromIndex:merged.length - 8000];
         self.logView.text = merged;
