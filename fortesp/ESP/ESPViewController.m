@@ -50,6 +50,11 @@
     [self onTimer];
 }
 
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [UIApplication sharedApplication].idleTimerDisabled = YES;
+}
+
 - (void)dealloc {
     [self.uiTimer invalidate];
 }
